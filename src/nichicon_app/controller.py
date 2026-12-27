@@ -147,6 +147,8 @@ class EssController:
         self._sbp_soc_reached_lockout = False
         self._sbp_reason = "OFF"
         self._sbp_last_surplus_w: int | None = None
+        self._ev_last_connected: dict[str, Any] | None = db.get_setting("ev_last_connected")
+        self._ev_departed: dict[str, Any] | None = db.get_setting("ev_departed")
 
     def start(self) -> None:
         self._client = EchonetClient(
@@ -287,7 +289,57 @@ class EssController:
 
         self._evaluate_guardrails(sample)
         self._evaluate_solar_batt_priority(sample)
+        self._track_ev_trip(sample)
         return sample
+
+    def _track_ev_trip(self, sample: dict[str, Any]) -> None:
+        ev_conn = sample.get("ev_conn")
+        ev_rem = sample.get("ev_rem_wh")
+        ev_soc = sample.get("ev_soc")
+        ts_epoch = sample["ts_epoch"]
+        ts_iso = sample["ts_iso"]
+
+        if ev_conn == "43" and ev_rem is not None:
+            if self._ev_departed is not None:
+                dep = self._ev_departed
+                away_min = (ts_epoch - dep["ts_epoch"]) / 60.0
+                if away_min >= 5.0:
+                    used_wh = (dep["rem_wh"] - ev_rem) if dep.get("rem_wh") is not None else None
+                    self.db.record_ev_trip(
+                        departed_iso=dep["ts_iso"],
+                        departed_epoch=dep["ts_epoch"],
+                        departed_soc=dep.get("soc"),
+                        departed_rem_wh=dep.get("rem_wh"),
+                        returned_iso=ts_iso,
+                        returned_epoch=ts_epoch,
+                        returned_soc=ev_soc,
+                        returned_rem_wh=ev_rem,
+                        used_wh=used_wh,
+                        away_minutes=away_min,
+                    )
+                    self.db.log_control(
+                        actor="ev_tracker",
+                        action="ev_trip_recorded",
+                        before_val=f"soc={dep.get('soc')}%,rem={dep.get('rem_wh')}Wh",
+                        after_val=f"soc={ev_soc}%,rem={ev_rem}Wh",
+                        ok=True,
+                        detail=f"away={away_min:.1f}min,used={used_wh}Wh",
+                    )
+                self._ev_departed = None
+                self.db.set_setting("ev_departed", None)
+
+            prev_rem = self._ev_last_connected.get("rem_wh") if self._ev_last_connected else None
+            self._ev_last_connected = {
+                "ts_iso": ts_iso,
+                "ts_epoch": ts_epoch,
+                "soc": ev_soc,
+                "rem_wh": ev_rem,
+            }
+            if prev_rem != ev_rem:
+                self.db.set_setting("ev_last_connected", self._ev_last_connected)
+        elif ev_conn == "30" and self._ev_departed is None and self._ev_last_connected is not None:
+            self._ev_departed = dict(self._ev_last_connected)
+            self.db.set_setting("ev_departed", self._ev_departed)
 
     def _snapshot_settings(self, sample: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -543,6 +595,7 @@ class EssController:
                 self.poll_once()
                 if time.monotonic() - self._last_rollup_ts >= 60.0:
                     self.db.refresh_hourly_summary(hours_back=3, lat=self.config.lat, lon=self.config.lon)
+                    self.db.refresh_daily_summary(days_back=3)
                     self._last_rollup_ts = time.monotonic()
             except Exception as exc:
                 log.warning("Poll error: %s", exc)
@@ -563,6 +616,10 @@ class EssController:
                     should_fetch = False
             except ValueError:
                 pass
+        if not should_fetch:
+            _, latest_rows = self.db.get_latest_open_meteo_rows("open_meteo_jma")
+            if latest_rows and latest_rows[0].get("humidity_pct") is None:
+                should_fetch = True
         if should_fetch:
             log.info("Running initial weather forecast fetch...")
             res = fetch_and_store_weather(

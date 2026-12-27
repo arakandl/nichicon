@@ -25,7 +25,8 @@
 - Software solar-surplus battery-priority charging mode using dynamic `027D01:0xEB` throttling.
 
 ### Phase 3: Weather-Aware Automated Control
-- Automatic charge/discharge optimization incorporating 7-day solar/weather forecasts and historical実測 data.
+- **Core principles**: Maximize solar PV self-consumption for home loads and EV operation, and minimize grid export. Decide whether and how much to charge the storage battery and EV during cheaper night hours based on forecasted solar generation, expected daytime home consumption, and EV demand.
+- **Load & demand correlation tracking**: Track daily total, daytime (06:00–01:00), and night (01:00–06:00) home consumption alongside temperature (avg/min/max, HDD/CDD), humidity (`relative_humidity_2m`), weekday/weekend flags, and EV away-trip consumption (`ev_trips`).
 - **Contract / Tariff context**:
   - Currently under **FIT** (Feed-in Tariff).
   - Electricity plan: **TEPCO Smart Life L** (lower night rate **01:00–06:00**).
@@ -38,13 +39,15 @@
   - Active SQLite DB (WAL mode): `NICHICON_DB_PATH` (configured in `.env`)
   - Daily online backups (`NICHICON_BACKUP_KEEP_DAYS` retention): `NICHICON_BACKUP_DIR` (configured in `.env`)
 - **Weather Forecast Collection** (4×/day at 00:05/06:05/12:05/18:05 JST):
-  - Open-Meteo `jma_seamless` & `best_match` (7-day hourly irradiance, cloud layers, temp, precip, sunshine)
+  - Open-Meteo `jma_seamless` & `best_match` (7-day hourly irradiance, cloud layers, temp, humidity `relative_humidity_2m`, precip, sunshine)
   - JMA official JSON (`NICHICON_JMA_AREA_CODE` / `NICHICON_JMA_SUBAREA_CODE`)
 - **REST API (Home Assistant / ML export friendly)**:
   - `GET /api/status` — live telemetry, parsed `0xF4` schedule, guardrails, solar-priority state, DB stats
   - `GET /api/history?range=1h|6h|24h|7d` — time-series data
+  - `GET /api/daily?days=90` — daily summaries (Smart Life L day/night split, weather, HDD/CDD) & EV trips
   - `GET /api/weather` — 7-day daily & hourly forecast summary
   - `GET /api/logs?limit=50` — control & external state-change audit log
+  - `GET /api/export/daily.csv?days=365` — ML-ready daily summary (temp/humidity vs load)
   - `GET /api/export/hourly.csv?days=365` — ML-ready hourly rollup joined with weather forecasts & solar geometry
   - `GET /api/export/forecasts.csv?days=30` — raw forecast snapshots with `lead_hours`
   - `POST /api/control/mode_schedule`, `/battery_discharge_min`, `/battery_mode`, `/ev_mode`

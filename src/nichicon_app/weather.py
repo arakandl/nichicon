@@ -13,7 +13,7 @@ from .db import Database
 JST = timezone(timedelta(hours=9))
 
 OPEN_METEO_HOURLY_VARS = (
-    "temperature_2m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,"
+    "temperature_2m,relative_humidity_2m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,"
     "shortwave_radiation,direct_radiation,diffuse_radiation,precipitation,"
     "weather_code,sunshine_duration"
 )
@@ -50,6 +50,7 @@ def _parse_open_meteo_rows(source: str, payload: dict[str, Any], issued_dt: date
             "target_epoch": target_epoch,
             "lead_hours": lead_hours,
             "temp_c": _at("temperature_2m", idx),
+            "humidity_pct": _at("relative_humidity_2m", idx),
             "cloud_cover_pct": _at("cloud_cover", idx),
             "cloud_low_pct": _at("cloud_cover_low", idx),
             "cloud_mid_pct": _at("cloud_cover_mid", idx),
@@ -192,6 +193,7 @@ def build_weather_api_response(
     daily: list[dict[str, Any]] = []
     for day, grp in sorted(daily_map.items()):
         temps = [g["temp_c"] for g in grp if g["temp_c"] is not None]
+        hums = [g["humidity_pct"] for g in grp if g.get("humidity_pct") is not None]
         daytime_clouds = [
             g["cloud_cover_pct"]
             for g in grp
@@ -210,6 +212,7 @@ def build_weather_api_response(
             "date": day,
             "temp_min_c": round(min(temps), 1) if temps else None,
             "temp_max_c": round(max(temps), 1) if temps else None,
+            "humidity_avg_pct": round(sum(hums) / len(hums), 0) if hums else None,
             "cloud_daytime_pct": round(sum(clouds) / len(clouds), 0) if clouds else None,
             "radiation_kwh_m2": rad_kwh_m2,
             "peak_shortwave_wm2": round(peak_rad, 0),
@@ -232,6 +235,7 @@ def build_weather_api_response(
             {
                 "target_time": r["target_time"],
                 "temp_c": r["temp_c"],
+                "humidity_pct": r.get("humidity_pct"),
                 "cloud_cover_pct": r["cloud_cover_pct"],
                 "shortwave_wm2": r["shortwave_wm2"],
                 "direct_wm2": r["direct_wm2"],

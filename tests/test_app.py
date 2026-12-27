@@ -244,6 +244,141 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
         ])
         self.assertFalse(ctrl._sbp_active)
 
+    def test_weather_migration_adds_humidity_column(self):
+        legacy_path = str(Path(self._tmp.name) / "legacy.db")
+        conn = sqlite3.connect(legacy_path)
+        conn.execute("""
+            CREATE TABLE weather_forecasts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                issued_at TEXT NOT NULL,
+                issued_epoch REAL NOT NULL,
+                target_time TEXT NOT NULL,
+                target_epoch REAL NOT NULL,
+                lead_hours INTEGER NOT NULL,
+                temp_c REAL,
+                cloud_cover_pct REAL,
+                UNIQUE(source, issued_at, target_time)
+            )
+        """)
+        conn.execute(
+            "INSERT INTO weather_forecasts (source, issued_at, issued_epoch, target_time, target_epoch, lead_hours, temp_c) "
+            "VALUES ('open_meteo_jma', '2026-12-27T00:00:00+09:00', 1.0, '2026-12-27T01:00:00+09:00', 2.0, 1, 5.0)"
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = Database(legacy_path)
+        try:
+            _, rows = migrated.get_latest_open_meteo_rows("open_meteo_jma")
+            self.assertEqual(len(rows), 1)
+            self.assertIn("humidity_pct", rows[0])
+            self.assertIsNone(rows[0]["humidity_pct"])
+            self.assertEqual(rows[0]["temp_c"], 5.0)
+        finally:
+            migrated.close()
+
+    def test_daily_summary_day_night_split_and_csv(self):
+        today = datetime.now(JST).date()
+        night_dt = datetime(today.year, today.month, today.day, 2, 0, tzinfo=JST)
+        day_dt = datetime(today.year, today.month, today.day, 13, 0, tzinfo=JST)
+
+        for base_dt, load_w, grid_w, pv_w in (
+            (night_dt, 1800, -1800, 0),
+            (day_dt, 3600, -600, 3000),
+        ):
+            for offset_s in (0, 60):
+                ts = base_dt.timestamp() + offset_s
+                self.db.insert_telemetry({
+                    "ts_epoch": ts,
+                    "ts_iso": datetime.fromtimestamp(ts, tz=JST).isoformat(timespec="seconds"),
+                    "pv_w": pv_w,
+                    "ext_pv_w": 0,
+                    "total_pv_w": pv_w,
+                    "load_w": load_w,
+                    "grid_w": grid_w,
+                    "pv_cum_gen_wh": int(pv_w * (offset_s / 3600.0)),
+                    "batt_soc": 50,
+                    "ev_conn": "43",
+                })
+
+        self.db.refresh_hourly_summary(hours_back=48)
+        self.db.upsert_weather_forecasts([
+            {
+                "source": "open_meteo_jma",
+                "issued_at": night_dt.isoformat(timespec="seconds"),
+                "issued_epoch": night_dt.timestamp(),
+                "target_time": night_dt.isoformat(timespec="seconds"),
+                "target_epoch": night_dt.timestamp(),
+                "lead_hours": 0,
+                "temp_c": 4.0,
+                "humidity_pct": 50.0,
+                "cloud_cover_pct": 0.0,
+                "shortwave_wm2": 0.0,
+                "precip_mm": 0.0,
+            },
+            {
+                "source": "open_meteo_jma",
+                "issued_at": night_dt.isoformat(timespec="seconds"),
+                "issued_epoch": night_dt.timestamp(),
+                "target_time": day_dt.isoformat(timespec="seconds"),
+                "target_epoch": day_dt.timestamp(),
+                "lead_hours": 11,
+                "temp_c": 12.0,
+                "humidity_pct": 40.0,
+                "cloud_cover_pct": 20.0,
+                "shortwave_wm2": 500.0,
+                "precip_mm": 0.0,
+            },
+        ])
+        self.assertEqual(self.db.refresh_daily_summary(days_back=2), 1)
+        daily = self.db.get_daily_summary(days=7)
+        self.assertEqual(len(daily), 1)
+        row = daily[0]
+        self.assertEqual(row["hours_covered"], 2)
+        self.assertAlmostEqual(row["load_night_kwh"], 0.03, places=3)   # 1800W * 60s
+        self.assertAlmostEqual(row["load_day_kwh"], 0.06, places=3)     # 3600W * 60s
+        self.assertAlmostEqual(row["load_total_kwh"], 0.09, places=3)
+        self.assertAlmostEqual(row["temp_avg_c"], 8.0, places=2)
+        self.assertAlmostEqual(row["humidity_avg_pct"], 45.0, places=1)
+        self.assertAlmostEqual(row["hdd_18"], 10.0, places=2)
+        self.assertEqual(row["cdd_24"], 0.0)
+
+        csv_text = self.db.export_daily_csv(days=7)
+        lines = csv_text.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("humidity_avg_pct", lines[0])
+        self.assertIn("hdd_18", lines[0])
+
+    def test_ev_trip_tracker(self):
+        cfg = AppConfig(db_path=self.db_path, backup_dir=self.backup_dir)
+        ctrl = EssController(cfg, self.db)
+        t0 = 1700000000.0
+
+        def s(ts, conn, soc=None, rem=None):
+            return {
+                "ts_epoch": ts,
+                "ts_iso": datetime.fromtimestamp(ts, tz=JST).isoformat(timespec="seconds"),
+                "ev_conn": conn,
+                "ev_soc": soc,
+                "ev_rem_wh": rem,
+            }
+
+        # Connected baseline
+        ctrl._track_ev_trip(s(t0, "43", 80, 69600))
+        # Short unlock/relock (< 5 min) -> no trip
+        ctrl._track_ev_trip(s(t0 + 60, "30"))
+        ctrl._track_ev_trip(s(t0 + 180, "43", 80, 69600))
+        self.assertEqual(len(self.db.get_ev_trips()), 0)
+
+        # Real away trip (departed after t0 + 180, returned at t0 + 3900 => 62 min, -8700 Wh)
+        ctrl._track_ev_trip(s(t0 + 300, "30"))
+        ctrl._track_ev_trip(s(t0 + 3900, "43", 70, 60900))
+        trips = self.db.get_ev_trips()
+        self.assertEqual(len(trips), 1)
+        self.assertEqual(trips[0]["used_wh"], 8700)
+        self.assertAlmostEqual(trips[0]["away_minutes"], 62.0, places=1)
+
 
 class TestConfig(unittest.TestCase):
     def test_load_dotenv_and_from_env(self):

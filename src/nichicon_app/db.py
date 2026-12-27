@@ -79,6 +79,7 @@ WEATHER_COLUMNS = (
     "target_epoch",
     "lead_hours",
     "temp_c",
+    "humidity_pct",
     "cloud_cover_pct",
     "cloud_low_pct",
     "cloud_mid_pct",
@@ -174,6 +175,7 @@ CREATE TABLE IF NOT EXISTS weather_forecasts (
     target_epoch REAL NOT NULL,
     lead_hours INTEGER NOT NULL,
     temp_c REAL,
+    humidity_pct REAL,
     cloud_cover_pct REAL,
     cloud_low_pct REAL,
     cloud_mid_pct REAL,
@@ -211,6 +213,51 @@ CREATE TABLE IF NOT EXISTS control_log (
     detail TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_control_log_ts ON control_log(ts_epoch);
+
+CREATE TABLE IF NOT EXISTS daily_summary (
+    date_jst TEXT PRIMARY KEY,
+    weekday INTEGER NOT NULL,
+    is_weekend INTEGER NOT NULL,
+    hours_covered INTEGER NOT NULL,
+    load_total_kwh REAL,
+    load_day_kwh REAL,
+    load_night_kwh REAL,
+    pv_ess_kwh REAL,
+    pv_ext_kwh REAL,
+    pv_total_kwh REAL,
+    grid_sell_kwh REAL,
+    grid_buy_total_kwh REAL,
+    grid_buy_day_kwh REAL,
+    grid_buy_night_kwh REAL,
+    batt_chg_kwh REAL,
+    batt_dis_kwh REAL,
+    ev_chg_kwh REAL,
+    ev_dis_kwh REAL,
+    temp_avg_c REAL,
+    temp_min_c REAL,
+    temp_max_c REAL,
+    humidity_avg_pct REAL,
+    radiation_kwh_m2 REAL,
+    cloud_daytime_pct REAL,
+    precip_mm REAL,
+    hdd_18 REAL,
+    cdd_24 REAL
+);
+
+CREATE TABLE IF NOT EXISTS ev_trips (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    departed_iso TEXT NOT NULL,
+    departed_epoch REAL NOT NULL,
+    departed_soc INTEGER,
+    departed_rem_wh INTEGER,
+    returned_iso TEXT NOT NULL,
+    returned_epoch REAL NOT NULL,
+    returned_soc INTEGER,
+    returned_rem_wh INTEGER,
+    used_wh INTEGER,
+    away_minutes REAL
+);
+CREATE INDEX IF NOT EXISTS idx_ev_trips_ret ON ev_trips(returned_epoch);
 
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -293,7 +340,16 @@ class Database:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA busy_timeout=10000;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_schema()
             self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(weather_forecasts)").fetchall()
+        }
+        if "humidity_pct" not in cols:
+            self._conn.execute("ALTER TABLE weather_forecasts ADD COLUMN humidity_pct REAL")
 
     def close(self) -> None:
         with self._lock:
@@ -688,7 +744,7 @@ class Database:
             if target_lead_hours is None:
                 row = self._conn.execute(
                     """
-                    SELECT temp_c, cloud_cover_pct, cloud_low_pct, cloud_mid_pct, cloud_high_pct,
+                    SELECT temp_c, humidity_pct, cloud_cover_pct, cloud_low_pct, cloud_mid_pct, cloud_high_pct,
                            shortwave_wm2, direct_wm2, diffuse_wm2, precip_mm, weather_code,
                            sunshine_sec, lead_hours, source
                     FROM weather_forecasts
@@ -746,6 +802,7 @@ class Database:
             "fc_source",
             "fc_lead_hours",
             "fc_temp_c",
+            "fc_humidity_pct",
             "fc_cloud_pct",
             "fc_cloud_low_pct",
             "fc_cloud_mid_pct",
@@ -803,6 +860,7 @@ class Database:
                     fc_latest.get("source"),
                     fc_latest.get("lead_hours"),
                     fc_latest.get("temp_c"),
+                    fc_latest.get("humidity_pct"),
                     fc_latest.get("cloud_cover_pct"),
                     fc_latest.get("cloud_low_pct"),
                     fc_latest.get("cloud_mid_pct"),
@@ -869,10 +927,255 @@ class Database:
         self.set_setting("last_backup_date", today_str)
         return str(dest_path)
 
+    def _latest_weather_for_date(self, date_jst: str) -> list[dict[str, Any]]:
+        prefix = f"{date_jst}T%"
+        for source in ("open_meteo_jma", "open_meteo_best"):
+            # Pick the most recent forecast value available for each target hour of date_jst
+            rows = self._conn.execute(
+                """
+                SELECT w.target_time, w.temp_c, w.humidity_pct, w.cloud_cover_pct,
+                       w.shortwave_wm2, w.precip_mm
+                FROM weather_forecasts w
+                JOIN (
+                    SELECT target_time, MAX(issued_epoch) AS max_issued
+                    FROM weather_forecasts
+                    WHERE source = ? AND target_time LIKE ?
+                    GROUP BY target_time
+                ) latest
+                  ON w.target_time = latest.target_time
+                 AND w.issued_epoch = latest.max_issued
+                WHERE w.source = ?
+                ORDER BY w.target_time ASC
+                """,
+                (source, prefix, source),
+            ).fetchall()
+            if rows:
+                return [dict(r) for r in rows]
+        return []
+
+    def refresh_daily_summary(self, days_back: int = 3) -> int:
+        today_jst = datetime.now(JST).date()
+        start_date = (today_jst - timedelta(days=max(0, days_back))).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM hourly_summary
+                WHERE substr(hour_iso, 1, 10) >= ?
+                ORDER BY hour_iso ASC
+                """,
+                (start_date,),
+            ).fetchall()
+
+        by_date: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            dkey = r["hour_iso"][:10]
+            by_date.setdefault(dkey, []).append(r)
+
+        if not by_date:
+            return 0
+
+        def _sum_kwh(vals: list[float | None]) -> float | None:
+            clean = [v for v in vals if v is not None]
+            return round(sum(clean) / 1000.0, 3) if clean else None
+
+        upserted = 0
+        with self._lock:
+            for dkey, group in sorted(by_date.items()):
+                dt_date = datetime.fromisoformat(dkey).date()
+                weekday = dt_date.weekday()
+                is_weekend = int(weekday >= 5)
+
+                night_rows = [g for g in group if int(g["hour_iso"][11:13]) in (1, 2, 3, 4, 5)]
+                day_rows = [g for g in group if int(g["hour_iso"][11:13]) not in (1, 2, 3, 4, 5)]
+
+                load_total_kwh = _sum_kwh([g["load_est_wh"] for g in group])
+                load_day_kwh = _sum_kwh([g["load_est_wh"] for g in day_rows])
+                load_night_kwh = _sum_kwh([g["load_est_wh"] for g in night_rows])
+
+                pv_ess_kwh = _sum_kwh([g["pv_gen_wh"] for g in group])
+                pv_ext_kwh = _sum_kwh([g["ext_pv_est_wh"] for g in group])
+                pv_total_kwh = (
+                    round((pv_ess_kwh or 0.0) + (pv_ext_kwh or 0.0), 3)
+                    if (pv_ess_kwh is not None or pv_ext_kwh is not None)
+                    else None
+                )
+
+                grid_sell_kwh = _sum_kwh([g["pv_sold_wh"] for g in group])
+                if grid_sell_kwh is None:
+                    grid_sell_kwh = _sum_kwh([g["grid_sell_est_wh"] for g in group])
+                grid_buy_total_kwh = _sum_kwh([g["grid_buy_est_wh"] for g in group])
+                grid_buy_day_kwh = _sum_kwh([g["grid_buy_est_wh"] for g in day_rows])
+                grid_buy_night_kwh = _sum_kwh([g["grid_buy_est_wh"] for g in night_rows])
+
+                batt_chg_kwh = _sum_kwh([g["batt_chg_wh"] for g in group])
+                batt_dis_kwh = _sum_kwh([g["batt_dis_wh"] for g in group])
+                ev_chg_kwh = _sum_kwh([g["ev_chg_wh"] for g in group])
+                ev_dis_kwh = _sum_kwh([g["ev_dis_wh"] for g in group])
+
+                wrows = self._latest_weather_for_date(dkey)
+                temps = [w["temp_c"] for w in wrows if w["temp_c"] is not None]
+                hums = [w["humidity_pct"] for w in wrows if w["humidity_pct"] is not None]
+                day_clouds = [
+                    w["cloud_cover_pct"]
+                    for w in wrows
+                    if w["cloud_cover_pct"] is not None and 7 <= int(w["target_time"][11:13]) <= 16
+                ]
+                temp_avg_c = round(sum(temps) / len(temps), 2) if temps else None
+                temp_min_c = round(min(temps), 1) if temps else None
+                temp_max_c = round(max(temps), 1) if temps else None
+                humidity_avg_pct = round(sum(hums) / len(hums), 1) if hums else None
+                radiation_kwh_m2 = (
+                    round(sum((w["shortwave_wm2"] or 0.0) for w in wrows) / 1000.0, 2)
+                    if wrows
+                    else None
+                )
+                cloud_daytime_pct = (
+                    round(sum(day_clouds) / len(day_clouds), 1) if day_clouds else None
+                )
+                precip_mm = (
+                    round(sum((w["precip_mm"] or 0.0) for w in wrows), 1) if wrows else None
+                )
+                hdd_18 = round(max(0.0, 18.0 - temp_avg_c), 2) if temp_avg_c is not None else None
+                cdd_24 = round(max(0.0, temp_avg_c - 24.0), 2) if temp_avg_c is not None else None
+
+                self._conn.execute(
+                    """
+                    INSERT INTO daily_summary (
+                        date_jst, weekday, is_weekend, hours_covered,
+                        load_total_kwh, load_day_kwh, load_night_kwh,
+                        pv_ess_kwh, pv_ext_kwh, pv_total_kwh,
+                        grid_sell_kwh, grid_buy_total_kwh, grid_buy_day_kwh, grid_buy_night_kwh,
+                        batt_chg_kwh, batt_dis_kwh, ev_chg_kwh, ev_dis_kwh,
+                        temp_avg_c, temp_min_c, temp_max_c, humidity_avg_pct,
+                        radiation_kwh_m2, cloud_daytime_pct, precip_mm, hdd_18, cdd_24
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    )
+                    ON CONFLICT(date_jst) DO UPDATE SET
+                        weekday=excluded.weekday,
+                        is_weekend=excluded.is_weekend,
+                        hours_covered=excluded.hours_covered,
+                        load_total_kwh=excluded.load_total_kwh,
+                        load_day_kwh=excluded.load_day_kwh,
+                        load_night_kwh=excluded.load_night_kwh,
+                        pv_ess_kwh=excluded.pv_ess_kwh,
+                        pv_ext_kwh=excluded.pv_ext_kwh,
+                        pv_total_kwh=excluded.pv_total_kwh,
+                        grid_sell_kwh=excluded.grid_sell_kwh,
+                        grid_buy_total_kwh=excluded.grid_buy_total_kwh,
+                        grid_buy_day_kwh=excluded.grid_buy_day_kwh,
+                        grid_buy_night_kwh=excluded.grid_buy_night_kwh,
+                        batt_chg_kwh=excluded.batt_chg_kwh,
+                        batt_dis_kwh=excluded.batt_dis_kwh,
+                        ev_chg_kwh=excluded.ev_chg_kwh,
+                        ev_dis_kwh=excluded.ev_dis_kwh,
+                        temp_avg_c=excluded.temp_avg_c,
+                        temp_min_c=excluded.temp_min_c,
+                        temp_max_c=excluded.temp_max_c,
+                        humidity_avg_pct=excluded.humidity_avg_pct,
+                        radiation_kwh_m2=excluded.radiation_kwh_m2,
+                        cloud_daytime_pct=excluded.cloud_daytime_pct,
+                        precip_mm=excluded.precip_mm,
+                        hdd_18=excluded.hdd_18,
+                        cdd_24=excluded.cdd_24
+                    """,
+                    (
+                        dkey, weekday, is_weekend, len(group),
+                        load_total_kwh, load_day_kwh, load_night_kwh,
+                        pv_ess_kwh, pv_ext_kwh, pv_total_kwh,
+                        grid_sell_kwh, grid_buy_total_kwh, grid_buy_day_kwh, grid_buy_night_kwh,
+                        batt_chg_kwh, batt_dis_kwh, ev_chg_kwh, ev_dis_kwh,
+                        temp_avg_c, temp_min_c, temp_max_c, humidity_avg_pct,
+                        radiation_kwh_m2, cloud_daytime_pct, precip_mm, hdd_18, cdd_24,
+                    ),
+                )
+                upserted += 1
+            self._conn.commit()
+        return upserted
+
+    def get_daily_summary(self, days: int = 90) -> list[dict[str, Any]]:
+        since_date = (datetime.now(JST).date() - timedelta(days=max(1, days))).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM daily_summary WHERE date_jst >= ? ORDER BY date_jst DESC",
+                (since_date,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def export_daily_csv(self, days: int = 365) -> str:
+        since_date = (datetime.now(JST).date() - timedelta(days=max(1, days))).isoformat()
+        headers = [
+            "date_jst", "weekday", "is_weekend", "hours_covered",
+            "load_total_kwh", "load_day_kwh", "load_night_kwh",
+            "pv_ess_kwh", "pv_ext_kwh", "pv_total_kwh",
+            "grid_sell_kwh", "grid_buy_total_kwh", "grid_buy_day_kwh", "grid_buy_night_kwh",
+            "batt_chg_kwh", "batt_dis_kwh", "ev_chg_kwh", "ev_dis_kwh",
+            "temp_avg_c", "temp_min_c", "temp_max_c", "humidity_avg_pct",
+            "radiation_kwh_m2", "cloud_daytime_pct", "precip_mm", "hdd_18", "cdd_24",
+        ]
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM daily_summary WHERE date_jst >= ? ORDER BY date_jst ASC",
+                (since_date,),
+            ).fetchall()
+            for r in rows:
+                writer.writerow([r[h] for h in headers])
+        return buf.getvalue()
+
+    def record_ev_trip(
+        self,
+        *,
+        departed_iso: str,
+        departed_epoch: float,
+        departed_soc: int | None,
+        departed_rem_wh: int | None,
+        returned_iso: str,
+        returned_epoch: float,
+        returned_soc: int | None,
+        returned_rem_wh: int | None,
+        used_wh: int | None,
+        away_minutes: float,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ev_trips (
+                    departed_iso, departed_epoch, departed_soc, departed_rem_wh,
+                    returned_iso, returned_epoch, returned_soc, returned_rem_wh,
+                    used_wh, away_minutes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    departed_iso, departed_epoch, departed_soc, departed_rem_wh,
+                    returned_iso, returned_epoch, returned_soc, returned_rem_wh,
+                    used_wh, round(away_minutes, 1),
+                ),
+            )
+            self._conn.commit()
+
+    def get_ev_trips(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM ev_trips ORDER BY returned_epoch DESC LIMIT ?",
+                (max(1, min(200, limit)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_db_stats(self) -> dict[str, Any]:
         with self._lock:
             counts = {}
-            for tbl in ("telemetry", "hourly_summary", "weather_forecasts", "jma_forecasts", "control_log"):
+            for tbl in (
+                "telemetry",
+                "hourly_summary",
+                "daily_summary",
+                "ev_trips",
+                "weather_forecasts",
+                "jma_forecasts",
+                "control_log",
+            ):
                 counts[tbl] = self._conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
         db_file = Path(self.db_path)
         size_bytes = db_file.stat().st_size if db_file.exists() else 0

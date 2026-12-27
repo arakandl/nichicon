@@ -99,9 +99,22 @@ def make_server(config: AppConfig, db: Database, controller: EssController) -> T
                     self._send_json(HTTPStatus.OK, {"logs": db.get_control_logs(limit)})
                     return
 
+                if path == "/api/daily":
+                    days = int(qs.get("days", ["90"])[0])
+                    self._send_json(HTTPStatus.OK, {
+                        "daily": db.get_daily_summary(days=days),
+                        "ev_trips": db.get_ev_trips(limit=20),
+                    })
+                    return
+
                 if path == "/api/export/hourly.csv":
                     days = int(qs.get("days", ["365"])[0])
                     self._send_csv("nichicon_hourly_ml.csv", db.export_hourly_csv(days=days))
+                    return
+
+                if path == "/api/export/daily.csv":
+                    days = int(qs.get("days", ["365"])[0])
+                    self._send_csv("nichicon_daily_ml.csv", db.export_daily_csv(days=days))
                     return
 
                 if path == "/api/export/forecasts.csv":

@@ -335,8 +335,29 @@
 
   <div class="card">
     <h2>
+      <span>日次実績・気温 vs 消費電力（フェーズ3学習用）</span>
+      <span style="font-size:0.78rem;color:var(--muted)">スマートライフL区分: 昼 06:00〜01:00 / 夜 01:00〜06:00</span>
+    </h2>
+    <canvas id="chart-temp-load" width="1100" height="220" style="height:210px"></canvas>
+    <div class="legend" style="margin-bottom:12px">
+      <span><i class="dot" style="background:var(--load)"></i>1日総消費 (kWh)</span>
+      <span><i class="dot" style="background:var(--ext)"></i>昼間帯消費 (kWh)</span>
+    </div>
+    <div class="scroll-x">
+      <table>
+        <thead>
+          <tr><th>日付</th><th>曜</th><th>気温 平均(低〜高)</th><th>湿度</th><th>PV合計</th><th>消費 総(昼/夜)</th><th>売電</th><th>昼買電</th><th>時間数</th></tr>
+        </thead>
+        <tbody id="daily-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
       <span>MLデータ蓄積・HDDバックアップ</span>
       <span class="btn-row">
+        <a href="/api/export/daily.csv?days=365"><button>日次集計CSV</button></a>
         <a href="/api/export/hourly.csv?days=365"><button>1時間集計CSV</button></a>
         <a href="/api/export/forecasts.csv?days=30"><button>気象予報CSV</button></a>
         <button onclick="triggerBackup()">今すぐバックアップ</button>
@@ -509,7 +530,7 @@ function updateStatusUI(s) {
     const rc = s.stats.row_counts;
     const mb = (s.stats.db_size_bytes / 1048576).toFixed(2);
     document.getElementById("db-stats").textContent =
-      `DBサイズ: ${mb} MB | 生データ: ${rc.telemetry}件 | 1時間集計: ${rc.hourly_summary}件 | 気象予報: ${rc.weather_forecasts}件 | 最終バックアップ: ${s.stats.last_backup_at || "未実行"} (${s.stats.last_backup_path || "-"})`;
+      `DBサイズ: ${mb} MB | 生データ: ${rc.telemetry}件 | 1時間集計: ${rc.hourly_summary}件 | 日次集計: ${rc.daily_summary ?? 0}日 | EV外出: ${rc.ev_trips ?? 0}回 | 気象予報: ${rc.weather_forecasts}件 | 最終バックアップ: ${s.stats.last_backup_at || "未実行"} (${s.stats.last_backup_path || "-"})`;
   }
 }
 
@@ -576,12 +597,28 @@ function drawChart(canvasId, points, series, fixedRange=null) {
 
 async function refreshAll() {
   try {
-    const [s, h, l] = await Promise.all([
+    const [s, h, l, d] = await Promise.all([
       fetch("/api/status").then(r => r.json()),
       fetch(`/api/history?range=${curRange}`).then(r => r.json()),
       fetch("/api/logs?limit=20").then(r => r.json()),
+      fetch("/api/daily?days=90").then(r => r.json()),
     ]);
     updateStatusUI(s);
+    drawTempLoadScatter(d.daily || []);
+    const WDAYS = ["月","火","水","木","金","土","日"];
+    const fmtKwh = v => v == null ? "--" : `${Number(v).toFixed(1)}`;
+    document.getElementById("daily-body").innerHTML = (d.daily || []).slice(0, 14).map(r => `
+      <tr>
+        <td>${r.date_jst}</td>
+        <td>${WDAYS[r.weekday] ?? ""}</td>
+        <td>${r.temp_avg_c != null ? `${r.temp_avg_c.toFixed(1)}°C (${r.temp_min_c ?? "--"}〜${r.temp_max_c ?? "--"})` : "--"}</td>
+        <td>${r.humidity_avg_pct != null ? `${Math.round(r.humidity_avg_pct)}%` : "--"}</td>
+        <td>${fmtKwh(r.pv_total_kwh)} kWh</td>
+        <td>${fmtKwh(r.load_total_kwh)} (${fmtKwh(r.load_day_kwh)}/${fmtKwh(r.load_night_kwh)})</td>
+        <td>${fmtKwh(r.grid_sell_kwh)} kWh</td>
+        <td>${fmtKwh(r.grid_buy_day_kwh)} kWh</td>
+        <td>${r.hours_covered}h</td>
+      </tr>`).join("");
     drawChart("chart-power", h.points, [
       {key: "total_pv_w", color: "#f5b700"},
       {key: "load_w", color: "#a78bfa"},
@@ -607,6 +644,52 @@ async function refreshAll() {
   }
 }
 
+function drawTempLoadScatter(daily) {
+  const cv = document.getElementById("chart-temp-load");
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const padL = 56, padR = 20, padT = 16, padB = 28;
+  const pts = (daily || []).filter(r => r.temp_avg_c != null && (r.load_total_kwh != null || r.load_day_kwh != null));
+  if (pts.length === 0) {
+    ctx.fillStyle = "#8fa3c8"; ctx.font = "14px sans-serif";
+    ctx.fillText("日次データ蓄積中…", W/2 - 55, H/2);
+    return;
+  }
+  const temps = pts.map(p => p.temp_avg_c);
+  const xMin = Math.floor(Math.min(...temps, 0) - 2);
+  const xMax = Math.ceil(Math.max(...temps, 30) + 2);
+  const loads = pts.flatMap(p => [p.load_total_kwh, p.load_day_kwh]).filter(v => v != null);
+  const yMin = 0;
+  const yMax = Math.max(10, Math.ceil(Math.max(...loads, 10) * 1.15));
+  const xOf = t => padL + ((t - xMin) / Math.max(1, xMax - xMin)) * (W - padL - padR);
+  const yOf = v => padT + (1 - (v - yMin) / (yMax - yMin)) * (H - padT - padB);
+
+  ctx.strokeStyle = "#253456"; ctx.lineWidth = 1;
+  ctx.fillStyle = "#8fa3c8"; ctx.font = "11px sans-serif";
+  for (let i = 0; i <= 4; i++) {
+    const val = yMin + (yMax - yMin) * (i / 4);
+    const y = yOf(val);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillText(`${Math.round(val)} kWh`, 4, y + 4);
+  }
+  for (let t = Math.ceil(xMin / 5) * 5; t <= xMax; t += 5) {
+    const x = xOf(t);
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
+    ctx.fillText(`${t}°C`, x - 10, H - 8);
+  }
+  for (const p of pts) {
+    if (p.load_total_kwh != null) {
+      ctx.fillStyle = "#a78bfa";
+      ctx.beginPath(); ctx.arc(xOf(p.temp_avg_c), yOf(p.load_total_kwh), 5, 0, Math.PI * 2); ctx.fill();
+    }
+    if (p.load_day_kwh != null) {
+      ctx.fillStyle = "#fb923c";
+      ctx.beginPath(); ctx.arc(xOf(p.temp_avg_c), yOf(p.load_day_kwh), 4, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+}
+
 async function refreshWeather() {
   try {
     const w = await fetch("/api/weather").then(r => r.json());
@@ -619,7 +702,7 @@ async function refreshWeather() {
         <div class="wd">${d.date.slice(5)}</div>
         <div class="wrad">${d.radiation_kwh_m2} <span style="font-size:0.72rem;color:var(--muted)">kWh/m²</span></div>
         <div>雲量 ${d.cloud_daytime_pct ?? "--"}% / ${d.sunshine_hours}h</div>
-        <div>${d.temp_min_c ?? "--"}〜${d.temp_max_c ?? "--"}°C</div>
+        <div>${d.temp_min_c ?? "--"}〜${d.temp_max_c ?? "--"}°C / 湿${d.humidity_avg_pct ?? "--"}%</div>
         <div style="color:var(--muted);font-size:0.73rem;margin-top:3px">${d.jma_weather || ""}</div>
       </div>`).join("");
   } catch (e) { console.error(e); }
