@@ -27,6 +27,7 @@
 ### Phase 3: Weather-Aware Automated Control
 - **Core principles**: Maximize solar PV self-consumption for home loads and EV operation, and minimize grid export. Decide whether and how much to charge the storage battery and EV during cheaper night hours based on forecasted solar generation, expected daytime home consumption, and EV demand.
 - **Load & demand correlation tracking**: Track daily total, daytime (06:00–01:00), and night (01:00–06:00) home consumption alongside temperature (avg/min/max, HDD/CDD), humidity (`relative_humidity_2m`), weekday/weekend flags, and EV away-trip consumption (`ev_trips`).
+- **Schedule & rest-time constraint**: `027D01:0xF4` requires total charge + discharge duration ≤ **23h 50m** (≥ 10 min unassigned gap per day, no overlap). In the tribrid setup, battery and EV have independent batteries/BMSs so separate rest windows are fine electrochemically; Phase 3 automated control (`0xDA`/`0xEB`) should still ensure the storage battery gets at least one 10–15 min idle (`0 A`) window per day for OCV/SOC calibration, cell balancing, and shared PCS health.
 - **Contract / Tariff context**:
   - Currently under **FIT** (Feed-in Tariff).
   - Electricity plan: **TEPCO Smart Life L** (lower night rate **01:00–06:00**).
