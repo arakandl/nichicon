@@ -1,0 +1,17 @@
+# Secrets & local environment
+.env
+.env.local
+
+# Runtime DB, raw snapshots, and logs (may contain local IPs / device serials)
+data/
+*.db
+*.db-*
+*.db-shm
+*.db-wal
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/

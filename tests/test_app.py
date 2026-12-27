@@ -1,0 +1,277 @@
+"""Unit tests for nichicon_app (solar geometry, schedule codec, DB, rollups, guardrails)."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import MagicMock
+
+from nichicon_app.config import AppConfig, load_dotenv
+from nichicon_app.controller import EssController, encode_f4_schedule, parse_f4_schedule
+from nichicon_app.db import JST, Database
+from nichicon_app.solar_geom import solar_position
+
+
+class TestSolarGeom(unittest.TestCase):
+    def test_tokyo_solstices_and_midnight(self):
+        lat, lon = 35.6812, 139.7671
+        # Winter solstice solar noon (~11:40 JST = 02:40 UTC) -> ~31 deg
+        elev_win, az_win = solar_position(datetime(2026, 12, 22, 2, 40, tzinfo=timezone.utc), lat, lon)
+        self.assertGreater(elev_win, 28.0)
+        self.assertLess(elev_win, 34.0)
+        self.assertGreater(az_win, 165.0)
+        self.assertLess(az_win, 195.0)
+
+        # Summer solstice solar noon (~11:42 JST = 02:42 UTC) -> ~78 deg
+        elev_sum, _ = solar_position(datetime(2026, 6, 21, 2, 42, tzinfo=timezone.utc), lat, lon)
+        self.assertGreater(elev_sum, 75.0)
+        self.assertLess(elev_sum, 81.0)
+
+        # Midnight JST (15:00 UTC) -> negative elevation
+        elev_night, _ = solar_position(datetime(2026, 12, 27, 15, 0, tzinfo=timezone.utc), lat, lon)
+        self.assertLess(elev_night, -30.0)
+
+
+class TestF4Schedule(unittest.TestCase):
+    def test_round_trip(self):
+        raw_hex = "000202010100053B06000032020109053B06000100"
+        parsed = parse_f4_schedule(raw_hex)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["active_mode"], 2)
+        self.assertEqual(parsed["sell"]["ch_start"], "01:00")
+        self.assertEqual(parsed["sell"]["ch_end"], "05:59")
+        self.assertEqual(parsed["green"]["ch_start"], "01:09")
+        reencoded = encode_f4_schedule(parsed["active_mode"], parsed["sell"], parsed["green"])
+        self.assertEqual(reencoded.hex().upper(), raw_hex)
+
+    def test_validation_errors(self):
+        good = {"ch_start": "01:00", "ch_end": "05:59", "di_start": "06:00", "di_end": "00:50"}
+        with self.assertRaises(ValueError):
+            encode_f4_schedule(3, good, good)
+        bad = {"ch_start": "24:00", "ch_end": "05:59", "di_start": "06:00", "di_end": "00:50"}
+        with self.assertRaises(ValueError):
+            encode_f4_schedule(1, bad, good)
+
+
+class TestDatabaseAndGuardrails(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self._tmp.name) / "test.db")
+        self.backup_dir = str(Path(self._tmp.name) / "backups")
+        self.db = Database(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def test_hourly_rollup_weather_join_and_backup(self):
+        now_jst = datetime.now(JST).replace(minute=10, second=0, microsecond=0)
+        t0 = now_jst.timestamp()
+        t1 = t0 + 60.0
+        for ts, pv_gen, pv_sold, curtailed_b2, soc in (
+            (t0, 10000, 2000, "41", 50),
+            (t1, 10050, 2020, "42", 52),
+        ):
+            self.db.insert_telemetry({
+                "ts_epoch": ts,
+                "ts_iso": datetime.fromtimestamp(ts, tz=JST).isoformat(timespec="seconds"),
+                "pv_w": 3000,
+                "ext_pv_w": 1800,
+                "total_pv_w": 4800,
+                "load_w": 2000,
+                "grid_w": 1000,
+                "pv_cum_gen_wh": pv_gen,
+                "pv_cum_sold_wh": pv_sold,
+                "pv_restraint_b2": curtailed_b2,
+                "pv_restraint_d1": "44",
+                "pv_limit_a0": 100,
+                "pv_limit_e5": 100,
+                "batt_soc": soc,
+                "batt_w": 500,
+                "ev_conn": "43",
+                "ev_soc": 70,
+            })
+
+        upserted = self.db.refresh_hourly_summary(hours_back=2)
+        self.assertEqual(upserted, 1)
+
+        hour_dt = now_jst.replace(minute=0)
+        self.db.upsert_weather_forecasts([{
+            "source": "open_meteo_jma",
+            "issued_at": hour_dt.isoformat(timespec="seconds"),
+            "issued_epoch": hour_dt.timestamp(),
+            "target_time": hour_dt.isoformat(timespec="seconds"),
+            "target_epoch": hour_dt.timestamp(),
+            "lead_hours": 0,
+            "temp_c": 10.5,
+            "cloud_cover_pct": 25.0,
+            "cloud_low_pct": 10.0,
+            "cloud_mid_pct": 15.0,
+            "cloud_high_pct": 0.0,
+            "shortwave_wm2": 450.0,
+            "direct_wm2": 320.0,
+            "diffuse_wm2": 130.0,
+            "precip_mm": 0.0,
+            "weather_code": 1,
+            "sunshine_sec": 3000.0,
+        }])
+
+        csv_text = self.db.export_hourly_csv(days=7)
+        lines = csv_text.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("pv_gen_wh", lines[0])
+        self.assertIn("50.0", lines[1])   # pv_gen_wh delta
+        self.assertIn("30.0", lines[1])   # ext_pv_est_wh (1800 W * 60s / 3600)
+        self.assertIn("450.0", lines[1])  # joined shortwave_wm2
+        self.assertIn(",1,", lines[1])    # curtailed_flag == 1
+
+        dest = self.db.backup_to(self.backup_dir, keep_days=30)
+        self.assertTrue(Path(dest).exists())
+        check_conn = sqlite3.connect(dest)
+        try:
+            res = check_conn.execute("PRAGMA integrity_check").fetchone()[0]
+            self.assertEqual(res, "ok")
+        finally:
+            check_conn.close()
+
+    def test_guardrail_triggers_only_when_enabled(self):
+        cfg = AppConfig(db_path=self.db_path, backup_dir=self.backup_dir)
+        ctrl = EssController(cfg, self.db)
+        ctrl.set_ev_mode = MagicMock(return_value={"ok": True})  # type: ignore[method-assign]
+
+        sample = {
+            "batt_soc": 50,
+            "batt_w": 0,
+            "ev_conn": "43",
+            "ev_soc": 82,
+            "ev_w": 3000,
+        }
+        # Default guardrails are all disabled -> should NOT fire
+        ctrl._evaluate_guardrails(sample)
+        ctrl.set_ev_mode.assert_not_called()
+
+        # Enable ev_charge_max_pct at 80% -> should fire once and then cooldown
+        self.db.set_guardrails({"ev_charge_max_pct": {"enabled": True, "pct": 80, "action": "auto"}})
+        ctrl._evaluate_guardrails(sample)
+        ctrl.set_ev_mode.assert_called_once_with("auto", actor="guardrail:ev_charge_max_pct")
+        ctrl._evaluate_guardrails(sample)
+        self.assertEqual(ctrl.set_ev_mode.call_count, 1)
+
+    def test_solar_batt_priority_config_and_validation(self):
+        cfg = self.db.get_solar_batt_priority()
+        self.assertFalse(cfg["enabled"])
+        self.assertEqual(cfg["target_soc_pct"], 90)
+        updated = self.db.set_solar_batt_priority({
+            "enabled": True,
+            "target_soc_pct": 80,
+            "start_threshold_w": 600,
+            "stop_threshold_w": 250,
+        })
+        self.assertTrue(updated["enabled"])
+        self.assertEqual(updated["target_soc_pct"], 80)
+        with self.assertRaises(ValueError):
+            self.db.set_solar_batt_priority({"stop_threshold_w": 700, "start_threshold_w": 600})
+        with self.assertRaises(ValueError):
+            self.db.set_solar_batt_priority({"max_charge_w": 5000})
+
+    def test_solar_batt_priority_state_machine(self):
+        cfg = AppConfig(db_path=self.db_path, backup_dir=self.backup_dir)
+        ctrl = EssController(cfg, self.db)
+        calls: list[tuple[int, bytes]] = []
+
+        def fake_set(target_ip, eoj, epc, edt, **kwargs):
+            calls.append((epc, edt))
+            return (True, 0x71)
+
+        fake_client = MagicMock()
+        fake_client.set_property.side_effect = fake_set
+        ctrl._client = fake_client
+
+        def sample(pv=3000, load=1500, batt_soc=50, batt_da="46", ev_conn="43", ev_da="40"):
+            return {
+                "total_pv_w": pv,
+                "load_w": load,
+                "batt_soc": batt_soc,
+                "batt_mode_da": batt_da,
+                "ev_conn": ev_conn,
+                "ev_mode_da": ev_da,
+            }
+
+        # Disabled -> no writes
+        ctrl._evaluate_solar_batt_priority(sample())
+        ctrl._evaluate_solar_batt_priority(sample())
+        self.assertEqual(calls, [])
+
+        self.db.set_solar_batt_priority({"enabled": True, "target_soc_pct": 80, "start_threshold_w": 500, "stop_threshold_w": 200, "margin_w": 100})
+
+        # EV unlocked -> skipped
+        ctrl._evaluate_solar_batt_priority(sample(ev_conn="30"))
+        ctrl._evaluate_solar_batt_priority(sample(ev_conn="30"))
+        self.assertEqual(calls, [])
+
+        # Manual EV charging -> never hijacked
+        ctrl._evaluate_solar_batt_priority(sample(ev_da="42"))
+        ctrl._evaluate_solar_batt_priority(sample(ev_da="42"))
+        self.assertEqual(calls, [])
+
+        # 2 consecutive high-surplus polls -> sets 0xEB FIRST, then 0xDA=0x42
+        ctrl._evaluate_solar_batt_priority(sample(pv=3000, load=1500))  # surplus 1500 -> target 1400
+        self.assertEqual(calls, [])
+        ctrl._evaluate_solar_batt_priority(sample(pv=3000, load=1500))
+        self.assertEqual(calls, [
+            (0xEB, (1400).to_bytes(4, "big")),
+            (0xDA, b"\x42"),
+        ])
+        self.assertTrue(ctrl._sbp_active)
+
+        # Deadband: small change (surplus 1540 -> target 1400) -> no write
+        calls.clear()
+        ctrl._evaluate_solar_batt_priority(sample(pv=3040, load=1500, batt_da="42"))
+        self.assertEqual(calls, [])
+
+        # Large change (surplus 2500 -> target 2400) -> updates 0xEB
+        ctrl._evaluate_solar_batt_priority(sample(pv=4000, load=1500, batt_da="42"))
+        self.assertEqual(calls, [(0xEB, (2400).to_bytes(4, "big"))])
+
+        # Target SOC reached -> restores 0xDA=0x46 and 0xEB=4000
+        calls.clear()
+        ctrl._evaluate_solar_batt_priority(sample(pv=4000, load=1500, batt_soc=80, batt_da="42"))
+        self.assertEqual(calls, [
+            (0xDA, b"\x46"),
+            (0xEB, (4000).to_bytes(4, "big")),
+        ])
+        self.assertFalse(ctrl._sbp_active)
+
+
+class TestConfig(unittest.TestCase):
+    def test_load_dotenv_and_from_env(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            env_file = Path(td) / ".env"
+            env_file.write_text(
+                "# comment\n"
+                "NICHICON_TARGET_IP=192.0.2.55\n"
+                "NICHICON_LOCATION_NAME=\"テスト市\"\n"
+                "NICHICON_HTTP_PORT=9123\n",
+                encoding="utf-8",
+            )
+            keys = ("NICHICON_TARGET_IP", "NICHICON_LOCATION_NAME", "NICHICON_HTTP_PORT")
+            saved = {k: os.environ.pop(k, None) for k in keys}
+            try:
+                load_dotenv(env_file)
+                cfg = AppConfig.from_env(env_file)
+                self.assertEqual(cfg.target_ip, "192.0.2.55")
+                self.assertEqual(cfg.location_name, "テスト市")
+                self.assertEqual(cfg.http_port, 9123)
+            finally:
+                for k in keys:
+                    os.environ.pop(k, None)
+                    if saved[k] is not None:
+                        os.environ[k] = saved[k]
+
+
+if __name__ == "__main__":
+    unittest.main()

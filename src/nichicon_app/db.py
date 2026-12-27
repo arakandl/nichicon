@@ -1,0 +1,886 @@
+"""SQLite WAL storage, hourly ML rollups, CSV exports, and safe online backups."""
+
+from __future__ import annotations
+
+import csv
+from datetime import datetime, timedelta, timezone
+import io
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Any
+
+from .solar_geom import solar_position
+
+JST = timezone(timedelta(hours=9))
+
+DEFAULT_GUARDRAILS: dict[str, Any] = {
+    "batt_charge_max_pct": {"enabled": False, "pct": 90, "action": "standby"},
+    "ev_charge_max_pct": {"enabled": False, "pct": 80, "action": "auto"},
+    "ev_discharge_min_pct": {"enabled": False, "pct": 40, "action": "auto"},
+}
+
+DEFAULT_SOLAR_BATT_PRIORITY: dict[str, Any] = {
+    "enabled": False,
+    "target_soc_pct": 90,
+    "start_threshold_w": 500,
+    "stop_threshold_w": 200,
+    "margin_w": 100,
+    "max_charge_w": 4000,
+    "only_when_ev_connected": True,
+}
+
+TELEMETRY_COLUMNS = (
+    "ts_epoch",
+    "ts_iso",
+    "pv_w",
+    "pv_cum_gen_wh",
+    "pv_cum_sold_wh",
+    "pv_restraint_b2",
+    "pv_restraint_d1",
+    "pv_limit_a0",
+    "pv_limit_e5",
+    "grid_w",
+    "load_w",
+    "ext_pv_w",
+    "total_pv_w",
+    "pcs_net_w",
+    "pcs_cum_in_wh",
+    "pcs_cum_out_wh",
+    "batt_soc",
+    "batt_rem_wh",
+    "batt_soh",
+    "batt_w",
+    "batt_status",
+    "batt_mode_da",
+    "batt_vendor_mode",
+    "batt_discharge_min_pct",
+    "batt_schedule_f4",
+    "batt_cum_chg_wh",
+    "batt_cum_dis_wh",
+    "ev_conn",
+    "ev_soc",
+    "ev_rem_wh",
+    "ev_w",
+    "ev_current_01a",
+    "ev_voltage_v",
+    "ev_mode_da",
+    "ev_cum_chg_wh",
+    "ev_cum_dis_wh",
+)
+
+WEATHER_COLUMNS = (
+    "source",
+    "issued_at",
+    "issued_epoch",
+    "target_time",
+    "target_epoch",
+    "lead_hours",
+    "temp_c",
+    "cloud_cover_pct",
+    "cloud_low_pct",
+    "cloud_mid_pct",
+    "cloud_high_pct",
+    "shortwave_wm2",
+    "direct_wm2",
+    "diffuse_wm2",
+    "precip_mm",
+    "weather_code",
+    "sunshine_sec",
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS telemetry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_epoch REAL NOT NULL,
+    ts_iso TEXT NOT NULL,
+    pv_w INTEGER,
+    pv_cum_gen_wh INTEGER,
+    pv_cum_sold_wh INTEGER,
+    pv_restraint_b2 TEXT,
+    pv_restraint_d1 TEXT,
+    pv_limit_a0 INTEGER,
+    pv_limit_e5 INTEGER,
+    grid_w INTEGER,
+    load_w INTEGER,
+    ext_pv_w INTEGER,
+    total_pv_w INTEGER,
+    pcs_net_w INTEGER,
+    pcs_cum_in_wh INTEGER,
+    pcs_cum_out_wh INTEGER,
+    batt_soc INTEGER,
+    batt_rem_wh INTEGER,
+    batt_soh INTEGER,
+    batt_w INTEGER,
+    batt_status TEXT,
+    batt_mode_da TEXT,
+    batt_vendor_mode TEXT,
+    batt_discharge_min_pct INTEGER,
+    batt_schedule_f4 TEXT,
+    batt_cum_chg_wh INTEGER,
+    batt_cum_dis_wh INTEGER,
+    ev_conn TEXT,
+    ev_soc INTEGER,
+    ev_rem_wh INTEGER,
+    ev_w INTEGER,
+    ev_current_01a INTEGER,
+    ev_voltage_v INTEGER,
+    ev_mode_da TEXT,
+    ev_cum_chg_wh INTEGER,
+    ev_cum_dis_wh INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry(ts_epoch);
+
+CREATE TABLE IF NOT EXISTS hourly_summary (
+    hour_iso TEXT PRIMARY KEY,
+    hour_epoch REAL NOT NULL,
+    sample_count INTEGER NOT NULL,
+    pv_avg_w REAL,
+    pv_max_w INTEGER,
+    ext_pv_avg_w REAL,
+    ext_pv_max_w INTEGER,
+    total_pv_avg_w REAL,
+    pv_gen_wh REAL,
+    pv_sold_wh REAL,
+    ext_pv_est_wh REAL,
+    load_avg_w REAL,
+    load_est_wh REAL,
+    grid_avg_w REAL,
+    grid_buy_est_wh REAL,
+    grid_sell_est_wh REAL,
+    batt_soc_avg REAL,
+    batt_soc_min INTEGER,
+    batt_soc_max INTEGER,
+    batt_chg_wh REAL,
+    batt_dis_wh REAL,
+    ev_soc_avg REAL,
+    ev_chg_wh REAL,
+    ev_dis_wh REAL,
+    ev_connected_ratio REAL,
+    curtailed_flag INTEGER NOT NULL DEFAULT 0,
+    solar_elev_deg REAL,
+    solar_azim_deg REAL
+);
+CREATE INDEX IF NOT EXISTS idx_hourly_epoch ON hourly_summary(hour_epoch);
+
+CREATE TABLE IF NOT EXISTS weather_forecasts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    issued_at TEXT NOT NULL,
+    issued_epoch REAL NOT NULL,
+    target_time TEXT NOT NULL,
+    target_epoch REAL NOT NULL,
+    lead_hours INTEGER NOT NULL,
+    temp_c REAL,
+    cloud_cover_pct REAL,
+    cloud_low_pct REAL,
+    cloud_mid_pct REAL,
+    cloud_high_pct REAL,
+    shortwave_wm2 REAL,
+    direct_wm2 REAL,
+    diffuse_wm2 REAL,
+    precip_mm REAL,
+    weather_code INTEGER,
+    sunshine_sec REAL,
+    UNIQUE(source, issued_at, target_time)
+);
+CREATE INDEX IF NOT EXISTS idx_weather_lookup
+    ON weather_forecasts(target_epoch, source, lead_hours);
+
+CREATE TABLE IF NOT EXISTS jma_forecasts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fetched_at TEXT NOT NULL,
+    report_datetime TEXT NOT NULL UNIQUE,
+    raw_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS control_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_epoch REAL NOT NULL,
+    ts_iso TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    eoj TEXT,
+    epc TEXT,
+    before_val TEXT,
+    requested_val TEXT,
+    after_val TEXT,
+    ok INTEGER NOT NULL,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_control_log_ts ON control_log(ts_epoch);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def _now_jst_iso() -> str:
+    return datetime.now(JST).isoformat(timespec="seconds")
+
+
+def _counter_delta(values: list[int | None]) -> float | None:
+    clean = [v for v in values if v is not None]
+    if len(clean) < 2:
+        return None
+    total = 0
+    prev = clean[0]
+    for cur in clean[1:]:
+        if cur >= prev:
+            total += cur - prev
+        prev = cur
+    return float(total)
+
+
+def _avg(values: list[int | float | None]) -> float | None:
+    clean = [v for v in values if v is not None]
+    if not clean:
+        return None
+    return round(sum(clean) / len(clean), 2)
+
+
+def _safe_max(values: list[int | None]) -> int | None:
+    clean = [v for v in values if v is not None]
+    return max(clean) if clean else None
+
+
+def _safe_min(values: list[int | None]) -> int | None:
+    clean = [v for v in values if v is not None]
+    return min(clean) if clean else None
+
+
+def _integrate_wh(samples: list[tuple[float, int | None]], *, sign: str = "all") -> float | None:
+    """Trapezoidal integration of instantaneous W over time (capped at 120s gap)."""
+    total_ws = 0.0
+    used = 0
+    for i in range(1, len(samples)):
+        t0, p0 = samples[i - 1]
+        t1, p1 = samples[i]
+        if p0 is None or p1 is None:
+            continue
+        dt = t1 - t0
+        if dt <= 0 or dt > 120.0:
+            continue
+        if sign == "pos":
+            v0, v1 = max(0, p0), max(0, p1)
+        elif sign == "neg_abs":
+            v0, v1 = max(0, -p0), max(0, -p1)
+        else:
+            v0, v1 = float(p0), float(p1)
+        total_ws += 0.5 * (v0 + v1) * dt
+        used += 1
+    if used == 0:
+        return None
+    return round(total_ws / 3600.0, 2)
+
+
+class Database:
+    """Thread-safe SQLite database wrapper."""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=10000;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def insert_telemetry(self, sample: dict[str, Any]) -> None:
+        placeholders = ", ".join("?" for _ in TELEMETRY_COLUMNS)
+        cols = ", ".join(TELEMETRY_COLUMNS)
+        values = [sample.get(c) for c in TELEMETRY_COLUMNS]
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO telemetry ({cols}) VALUES ({placeholders})",
+                values,
+            )
+            self._conn.commit()
+
+    def get_latest_telemetry(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM telemetry ORDER BY ts_epoch DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_history(self, range_key: str = "24h") -> list[dict[str, Any]]:
+        now = time.time()
+        specs = {
+            "1h": (3600, 0),
+            "6h": (6 * 3600, 60),
+            "24h": (24 * 3600, 300),
+            "7d": (7 * 24 * 3600, 1800),
+        }
+        window_sec, bucket_sec = specs.get(range_key, specs["24h"])
+        since = now - window_sec
+        with self._lock:
+            if bucket_sec == 0:
+                rows = self._conn.execute(
+                    """
+                    SELECT ts_epoch, ts_iso, pv_w, ext_pv_w, total_pv_w, load_w,
+                           grid_w, batt_w, batt_soc, ev_w, ev_soc, ev_conn
+                    FROM telemetry
+                    WHERE ts_epoch >= ?
+                    ORDER BY ts_epoch ASC
+                    """,
+                    (since,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+            rows = self._conn.execute(
+                """
+                SELECT
+                    CAST(ts_epoch / ? AS INTEGER) * ? AS ts_epoch,
+                    MIN(ts_iso) AS ts_iso,
+                    ROUND(AVG(pv_w), 1) AS pv_w,
+                    ROUND(AVG(ext_pv_w), 1) AS ext_pv_w,
+                    ROUND(AVG(total_pv_w), 1) AS total_pv_w,
+                    ROUND(AVG(load_w), 1) AS load_w,
+                    ROUND(AVG(grid_w), 1) AS grid_w,
+                    ROUND(AVG(batt_w), 1) AS batt_w,
+                    ROUND(AVG(batt_soc), 1) AS batt_soc,
+                    ROUND(AVG(ev_w), 1) AS ev_w,
+                    ROUND(AVG(ev_soc), 1) AS ev_soc
+                FROM telemetry
+                WHERE ts_epoch >= ?
+                GROUP BY CAST(ts_epoch / ? AS INTEGER)
+                ORDER BY ts_epoch ASC
+                """,
+                (bucket_sec, bucket_sec, since, bucket_sec),
+            ).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                d["ts_iso"] = datetime.fromtimestamp(d["ts_epoch"], tz=JST).isoformat(
+                    timespec="seconds"
+                )
+                result.append(d)
+            return result
+
+    def refresh_hourly_summary(
+        self,
+        hours_back: int = 3,
+        lat: float = 35.6812,
+        lon: float = 139.7671,
+    ) -> int:
+        now_jst = datetime.now(JST).replace(minute=0, second=0, microsecond=0)
+        start_jst = now_jst - timedelta(hours=max(1, hours_back))
+        since_epoch = start_jst.timestamp()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM telemetry WHERE ts_epoch >= ? ORDER BY ts_epoch ASC",
+                (since_epoch,),
+            ).fetchall()
+
+        buckets: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            dt = datetime.fromtimestamp(r["ts_epoch"], tz=JST)
+            hour_dt = dt.replace(minute=0, second=0, microsecond=0)
+            key = hour_dt.isoformat(timespec="seconds")
+            buckets.setdefault(key, []).append(r)
+
+        if not buckets:
+            return 0
+
+        upserted = 0
+        with self._lock:
+            for hour_iso, group in sorted(buckets.items()):
+                hour_dt = datetime.fromisoformat(hour_iso)
+                hour_epoch = hour_dt.timestamp()
+                mid_utc = (hour_dt + timedelta(minutes=30)).astimezone(timezone.utc)
+                elev, azim = solar_position(mid_utc, lat, lon)
+
+                pv_vals = [g["pv_w"] for g in group]
+                ext_vals = [g["ext_pv_w"] for g in group]
+                tot_vals = [g["total_pv_w"] for g in group]
+                load_vals = [g["load_w"] for g in group]
+                grid_vals = [g["grid_w"] for g in group]
+                bsoc_vals = [g["batt_soc"] for g in group]
+                esoc_vals = [g["ev_soc"] for g in group]
+                ev_conn_ratio = round(
+                    sum(1 for g in group if g["ev_conn"] == "43") / len(group), 3
+                )
+                curtailed = int(
+                    any(
+                        (g["pv_restraint_b2"] not in (None, "", "41"))
+                        or (g["pv_restraint_d1"] not in (None, "", "44"))
+                        or (g["pv_limit_a0"] is not None and g["pv_limit_a0"] < 100)
+                        or (g["pv_limit_e5"] is not None and g["pv_limit_e5"] < 100)
+                        for g in group
+                    )
+                )
+
+                params = (
+                    hour_iso,
+                    hour_epoch,
+                    len(group),
+                    _avg(pv_vals),
+                    _safe_max(pv_vals),
+                    _avg(ext_vals),
+                    _safe_max(ext_vals),
+                    _avg(tot_vals),
+                    _counter_delta([g["pv_cum_gen_wh"] for g in group]),
+                    _counter_delta([g["pv_cum_sold_wh"] for g in group]),
+                    _integrate_wh([(g["ts_epoch"], g["ext_pv_w"]) for g in group], sign="pos"),
+                    _avg(load_vals),
+                    _integrate_wh([(g["ts_epoch"], g["load_w"]) for g in group], sign="pos"),
+                    _avg(grid_vals),
+                    _integrate_wh([(g["ts_epoch"], g["grid_w"]) for g in group], sign="neg_abs"),
+                    _integrate_wh([(g["ts_epoch"], g["grid_w"]) for g in group], sign="pos"),
+                    _avg(bsoc_vals),
+                    _safe_min(bsoc_vals),
+                    _safe_max(bsoc_vals),
+                    _counter_delta([g["batt_cum_chg_wh"] for g in group]),
+                    _counter_delta([g["batt_cum_dis_wh"] for g in group]),
+                    _avg(esoc_vals),
+                    _counter_delta([g["ev_cum_chg_wh"] for g in group]),
+                    _counter_delta([g["ev_cum_dis_wh"] for g in group]),
+                    ev_conn_ratio,
+                    curtailed,
+                    elev,
+                    azim,
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO hourly_summary (
+                        hour_iso, hour_epoch, sample_count,
+                        pv_avg_w, pv_max_w, ext_pv_avg_w, ext_pv_max_w, total_pv_avg_w,
+                        pv_gen_wh, pv_sold_wh, ext_pv_est_wh,
+                        load_avg_w, load_est_wh,
+                        grid_avg_w, grid_buy_est_wh, grid_sell_est_wh,
+                        batt_soc_avg, batt_soc_min, batt_soc_max, batt_chg_wh, batt_dis_wh,
+                        ev_soc_avg, ev_chg_wh, ev_dis_wh, ev_connected_ratio,
+                        curtailed_flag, solar_elev_deg, solar_azim_deg
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    )
+                    ON CONFLICT(hour_iso) DO UPDATE SET
+                        hour_epoch=excluded.hour_epoch,
+                        sample_count=excluded.sample_count,
+                        pv_avg_w=excluded.pv_avg_w,
+                        pv_max_w=excluded.pv_max_w,
+                        ext_pv_avg_w=excluded.ext_pv_avg_w,
+                        ext_pv_max_w=excluded.ext_pv_max_w,
+                        total_pv_avg_w=excluded.total_pv_avg_w,
+                        pv_gen_wh=excluded.pv_gen_wh,
+                        pv_sold_wh=excluded.pv_sold_wh,
+                        ext_pv_est_wh=excluded.ext_pv_est_wh,
+                        load_avg_w=excluded.load_avg_w,
+                        load_est_wh=excluded.load_est_wh,
+                        grid_avg_w=excluded.grid_avg_w,
+                        grid_buy_est_wh=excluded.grid_buy_est_wh,
+                        grid_sell_est_wh=excluded.grid_sell_est_wh,
+                        batt_soc_avg=excluded.batt_soc_avg,
+                        batt_soc_min=excluded.batt_soc_min,
+                        batt_soc_max=excluded.batt_soc_max,
+                        batt_chg_wh=excluded.batt_chg_wh,
+                        batt_dis_wh=excluded.batt_dis_wh,
+                        ev_soc_avg=excluded.ev_soc_avg,
+                        ev_chg_wh=excluded.ev_chg_wh,
+                        ev_dis_wh=excluded.ev_dis_wh,
+                        ev_connected_ratio=excluded.ev_connected_ratio,
+                        curtailed_flag=excluded.curtailed_flag,
+                        solar_elev_deg=excluded.solar_elev_deg,
+                        solar_azim_deg=excluded.solar_azim_deg
+                    """,
+                    params,
+                )
+                upserted += 1
+            self._conn.commit()
+        return upserted
+
+    def upsert_weather_forecasts(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        cols = ", ".join(WEATHER_COLUMNS)
+        placeholders = ", ".join("?" for _ in WEATHER_COLUMNS)
+        with self._lock:
+            cur = self._conn.executemany(
+                f"INSERT OR REPLACE INTO weather_forecasts ({cols}) VALUES ({placeholders})",
+                [[r.get(c) for c in WEATHER_COLUMNS] for r in rows],
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    def upsert_jma_forecast(self, fetched_at: str, report_datetime: str, raw_json: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO jma_forecasts (fetched_at, report_datetime, raw_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(report_datetime) DO UPDATE SET
+                    fetched_at=excluded.fetched_at,
+                    raw_json=excluded.raw_json
+                """,
+                (fetched_at, report_datetime, raw_json),
+            )
+            self._conn.commit()
+
+    def get_latest_open_meteo_rows(self, source: str) -> tuple[str | None, list[dict[str, Any]]]:
+        with self._lock:
+            issued_row = self._conn.execute(
+                "SELECT issued_at FROM weather_forecasts WHERE source = ? ORDER BY issued_epoch DESC LIMIT 1",
+                (source,),
+            ).fetchone()
+            if issued_row is None:
+                return None, []
+            issued_at = issued_row["issued_at"]
+            rows = self._conn.execute(
+                """
+                SELECT * FROM weather_forecasts
+                WHERE source = ? AND issued_at = ?
+                ORDER BY target_epoch ASC
+                """,
+                (source, issued_at),
+            ).fetchall()
+            return issued_at, [dict(r) for r in rows]
+
+    def get_latest_jma_forecast(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT fetched_at, report_datetime, raw_json FROM jma_forecasts ORDER BY report_datetime DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def log_control(
+        self,
+        *,
+        actor: str,
+        action: str,
+        eoj: str | None = None,
+        epc: str | None = None,
+        before_val: str | None = None,
+        requested_val: str | None = None,
+        after_val: str | None = None,
+        ok: bool = True,
+        detail: str | None = None,
+    ) -> None:
+        now = time.time()
+        iso = datetime.fromtimestamp(now, tz=JST).isoformat(timespec="seconds")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO control_log (
+                    ts_epoch, ts_iso, actor, action, eoj, epc,
+                    before_val, requested_val, after_val, ok, detail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, iso, actor, action, eoj, epc, before_val, requested_val, after_val, int(ok), detail),
+            )
+            self._conn.commit()
+
+    def get_control_logs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM control_log ORDER BY ts_epoch DESC LIMIT ?",
+                (max(1, min(500, limit)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return default
+        return json.loads(row["value_json"])
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json=excluded.value_json,
+                    updated_at=excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), _now_jst_iso()),
+            )
+            self._conn.commit()
+
+    def get_guardrails(self) -> dict[str, Any]:
+        saved = self.get_setting("guardrails")
+        merged = json.loads(json.dumps(DEFAULT_GUARDRAILS))
+        if isinstance(saved, dict):
+            for k in DEFAULT_GUARDRAILS:
+                if isinstance(saved.get(k), dict):
+                    merged[k].update(saved[k])
+        return merged
+
+    def set_guardrails(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_guardrails()
+        allowed_actions = {"standby", "auto"}
+        for key in DEFAULT_GUARDRAILS:
+            if key not in cfg or not isinstance(cfg[key], dict):
+                continue
+            item = cfg[key]
+            if "enabled" in item:
+                cur[key]["enabled"] = bool(item["enabled"])
+            if "pct" in item:
+                pct = int(item["pct"])
+                if not (5 <= pct <= 100):
+                    raise ValueError(f"{key}.pct must be between 5 and 100")
+                cur[key]["pct"] = pct
+            if "action" in item:
+                act = str(item["action"])
+                if act not in allowed_actions:
+                    raise ValueError(f"{key}.action must be one of {sorted(allowed_actions)}")
+                cur[key]["action"] = act
+        self.set_setting("guardrails", cur)
+        return cur
+
+    def get_solar_batt_priority(self) -> dict[str, Any]:
+        saved = self.get_setting("solar_batt_priority")
+        merged = dict(DEFAULT_SOLAR_BATT_PRIORITY)
+        if isinstance(saved, dict):
+            for k in DEFAULT_SOLAR_BATT_PRIORITY:
+                if k in saved:
+                    merged[k] = saved[k]
+        return merged
+
+    def set_solar_batt_priority(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_solar_batt_priority()
+        if "enabled" in cfg:
+            cur["enabled"] = bool(cfg["enabled"])
+        if "only_when_ev_connected" in cfg:
+            cur["only_when_ev_connected"] = bool(cfg["only_when_ev_connected"])
+        int_bounds = {
+            "target_soc_pct": (20, 100),
+            "start_threshold_w": (100, 3000),
+            "stop_threshold_w": (0, 2500),
+            "margin_w": (0, 1000),
+            "max_charge_w": (500, 4000),
+        }
+        for key, (lo, hi) in int_bounds.items():
+            if key in cfg:
+                val = int(cfg[key])
+                if not (lo <= val <= hi):
+                    raise ValueError(f"{key} must be between {lo} and {hi}")
+                cur[key] = val
+        if cur["stop_threshold_w"] >= cur["start_threshold_w"]:
+            raise ValueError("stop_threshold_w must be less than start_threshold_w")
+        self.set_setting("solar_batt_priority", cur)
+        return cur
+
+    def _find_forecast_for_hour(
+        self,
+        hour_epoch: float,
+        target_lead_hours: int | None = None,
+    ) -> dict[str, Any] | None:
+        for source in ("open_meteo_jma", "open_meteo_best"):
+            if target_lead_hours is None:
+                row = self._conn.execute(
+                    """
+                    SELECT temp_c, cloud_cover_pct, cloud_low_pct, cloud_mid_pct, cloud_high_pct,
+                           shortwave_wm2, direct_wm2, diffuse_wm2, precip_mm, weather_code,
+                           sunshine_sec, lead_hours, source
+                    FROM weather_forecasts
+                    WHERE source = ? AND ABS(target_epoch - ?) <= 60
+                    ORDER BY issued_epoch DESC
+                    LIMIT 1
+                    """,
+                    (source, hour_epoch),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT temp_c, cloud_cover_pct, shortwave_wm2, lead_hours, source
+                    FROM weather_forecasts
+                    WHERE source = ? AND ABS(target_epoch - ?) <= 60 AND lead_hours >= 0
+                    ORDER BY ABS(lead_hours - ?) ASC, issued_epoch DESC
+                    LIMIT 1
+                    """,
+                    (source, hour_epoch, target_lead_hours),
+                ).fetchone()
+            if row is not None:
+                return dict(row)
+        return None
+
+    def export_hourly_csv(self, days: int = 365) -> str:
+        since = time.time() - max(1, days) * 86400
+        headers = [
+            "hour_iso",
+            "sample_count",
+            "pv_avg_w",
+            "pv_max_w",
+            "ext_pv_avg_w",
+            "ext_pv_max_w",
+            "total_pv_avg_w",
+            "pv_gen_wh",
+            "pv_sold_wh",
+            "ext_pv_est_wh",
+            "load_avg_w",
+            "load_est_wh",
+            "grid_avg_w",
+            "grid_buy_est_wh",
+            "grid_sell_est_wh",
+            "batt_soc_avg",
+            "batt_soc_min",
+            "batt_soc_max",
+            "batt_chg_wh",
+            "batt_dis_wh",
+            "ev_soc_avg",
+            "ev_chg_wh",
+            "ev_dis_wh",
+            "ev_connected_ratio",
+            "curtailed_flag",
+            "solar_elev_deg",
+            "solar_azim_deg",
+            "fc_source",
+            "fc_lead_hours",
+            "fc_temp_c",
+            "fc_cloud_pct",
+            "fc_cloud_low_pct",
+            "fc_cloud_mid_pct",
+            "fc_cloud_high_pct",
+            "fc_shortwave_wm2",
+            "fc_direct_wm2",
+            "fc_diffuse_wm2",
+            "fc_precip_mm",
+            "fc_weather_code",
+            "fc_sunshine_sec",
+            "fc24_lead_hours",
+            "fc24_temp_c",
+            "fc24_cloud_pct",
+            "fc24_shortwave_wm2",
+        ]
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM hourly_summary WHERE hour_epoch >= ? ORDER BY hour_epoch ASC",
+                (since,),
+            ).fetchall()
+            for r in rows:
+                fc_latest = self._find_forecast_for_hour(r["hour_epoch"], target_lead_hours=None) or {}
+                fc_24 = self._find_forecast_for_hour(r["hour_epoch"], target_lead_hours=24) or {}
+                writer.writerow([
+                    r["hour_iso"],
+                    r["sample_count"],
+                    r["pv_avg_w"],
+                    r["pv_max_w"],
+                    r["ext_pv_avg_w"],
+                    r["ext_pv_max_w"],
+                    r["total_pv_avg_w"],
+                    r["pv_gen_wh"],
+                    r["pv_sold_wh"],
+                    r["ext_pv_est_wh"],
+                    r["load_avg_w"],
+                    r["load_est_wh"],
+                    r["grid_avg_w"],
+                    r["grid_buy_est_wh"],
+                    r["grid_sell_est_wh"],
+                    r["batt_soc_avg"],
+                    r["batt_soc_min"],
+                    r["batt_soc_max"],
+                    r["batt_chg_wh"],
+                    r["batt_dis_wh"],
+                    r["ev_soc_avg"],
+                    r["ev_chg_wh"],
+                    r["ev_dis_wh"],
+                    r["ev_connected_ratio"],
+                    r["curtailed_flag"],
+                    r["solar_elev_deg"],
+                    r["solar_azim_deg"],
+                    fc_latest.get("source"),
+                    fc_latest.get("lead_hours"),
+                    fc_latest.get("temp_c"),
+                    fc_latest.get("cloud_cover_pct"),
+                    fc_latest.get("cloud_low_pct"),
+                    fc_latest.get("cloud_mid_pct"),
+                    fc_latest.get("cloud_high_pct"),
+                    fc_latest.get("shortwave_wm2"),
+                    fc_latest.get("direct_wm2"),
+                    fc_latest.get("diffuse_wm2"),
+                    fc_latest.get("precip_mm"),
+                    fc_latest.get("weather_code"),
+                    fc_latest.get("sunshine_sec"),
+                    fc_24.get("lead_hours"),
+                    fc_24.get("temp_c"),
+                    fc_24.get("cloud_cover_pct"),
+                    fc_24.get("shortwave_wm2"),
+                ])
+        return buf.getvalue()
+
+    def export_forecasts_csv(self, days: int = 30) -> str:
+        since = time.time() - max(1, days) * 86400
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(WEATHER_COLUMNS)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM weather_forecasts
+                WHERE issued_epoch >= ?
+                ORDER BY issued_epoch ASC, source ASC, target_epoch ASC
+                """,
+                (since,),
+            ).fetchall()
+            for r in rows:
+                writer.writerow([r[c] for c in WEATHER_COLUMNS])
+        return buf.getvalue()
+
+    def backup_to(self, backup_dir: str, keep_days: int = 90) -> str:
+        out_dir = Path(backup_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        today_str = datetime.now(JST).strftime("%Y-%m-%d")
+        dest_path = out_dir / f"nichicon-{today_str}.db"
+        tmp_path = out_dir / f".nichicon-{today_str}.db.tmp"
+
+        with self._lock:
+            dst = sqlite3.connect(str(tmp_path))
+            try:
+                self._conn.backup(dst)
+                dst.commit()
+            finally:
+                dst.close()
+        tmp_path.replace(dest_path)
+
+        # Prune backups older than keep_days
+        cutoff = time.time() - max(1, keep_days) * 86400
+        for p in out_dir.glob("nichicon-*.db"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+
+        now_iso = _now_jst_iso()
+        self.set_setting("last_backup_at", now_iso)
+        self.set_setting("last_backup_path", str(dest_path))
+        self.set_setting("last_backup_date", today_str)
+        return str(dest_path)
+
+    def get_db_stats(self) -> dict[str, Any]:
+        with self._lock:
+            counts = {}
+            for tbl in ("telemetry", "hourly_summary", "weather_forecasts", "jma_forecasts", "control_log"):
+                counts[tbl] = self._conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+        db_file = Path(self.db_path)
+        size_bytes = db_file.stat().st_size if db_file.exists() else 0
+        return {
+            "db_path": self.db_path,
+            "db_size_bytes": size_bytes,
+            "row_counts": counts,
+            "last_backup_at": self.get_setting("last_backup_at"),
+            "last_backup_path": self.get_setting("last_backup_path"),
+            "last_weather_fetch_at": self.get_setting("last_weather_fetch_at"),
+        }

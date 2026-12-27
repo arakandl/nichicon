@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESS-T3 エネルギーダッシュボード</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #131c31;
+    --panel-2: #19243d;
+    --border: #253456;
+    --text: #e6eefc;
+    --muted: #8fa3c8;
+    --pv: #f5b700;
+    --ext: #fb923c;
+    --batt: #22c55e;
+    --ev: #38bdf8;
+    --grid-buy: #f43f5e;
+    --grid-sell: #34d399;
+    --load: #a78bfa;
+    --danger: #ef4444;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1220px; margin: 0 auto; padding: 16px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 16px; padding: 14px 18px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  .title { font-size: 1.15rem; font-weight: 700; letter-spacing: 0.02em; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 0.82rem; }
+  .badge {
+    padding: 4px 10px; border-radius: 999px; background: var(--panel-2);
+    border: 1px solid var(--border); white-space: nowrap;
+  }
+  .badge.ok { border-color: rgba(34,197,94,0.5); color: #86efac; }
+  .badge.warn { border-color: rgba(245,183,0,0.5); color: #fde68a; }
+  .badge.err { border-color: rgba(239,68,68,0.6); color: #fca5a5; }
+  .badge.ev-on { border-color: rgba(56,189,248,0.6); color: #7dd3fc; }
+  .grid-kpi {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px; margin-bottom: 16px;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px 16px; margin-bottom: 16px;
+  }
+  .grid-kpi .card { margin-bottom: 0; }
+  .kpi-label { font-size: 0.8rem; color: var(--muted); display: flex; justify-content: space-between; }
+  .kpi-val { font-size: 1.65rem; font-weight: 700; margin: 4px 0; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 0.78rem; color: var(--muted); }
+  .bar-bg { height: 8px; background: #0d1526; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+  .bar-fill { height: 100%; border-radius: 999px; transition: width 0.3s; }
+  h2 {
+    font-size: 0.98rem; margin: 0 0 12px; display: flex; align-items: center;
+    justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  }
+  .flow-wrap { display: grid; grid-template-columns: 1fr; gap: 12px; }
+  svg.flow { width: 100%; height: auto; max-height: 230px; display: block; }
+  .range-btns { display: flex; gap: 6px; }
+  button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 12px; font-size: 0.84rem; cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover:not(:disabled) { border-color: #4f6ca8; background: #203052; }
+  button.active { background: #1d4ed8; border-color: #3b82f6; }
+  button.primary { background: #0f766e; border-color: #14b8a6; }
+  button.primary:hover:not(:disabled) { background: #0d9488; }
+  button.danger { background: #7f1d1d; border-color: #ef4444; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  canvas { width: 100%; height: 220px; display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 0.78rem; color: var(--muted); margin-top: 6px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .ctrl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+  .subpanel { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .subpanel h3 { margin: 0 0 10px; font-size: 0.9rem; color: #cbd5e1; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .sched-row { display: grid; grid-template-columns: 74px 1fr 16px 1fr; gap: 6px; align-items: center; margin-bottom: 8px; font-size: 0.82rem; }
+  input[type="time"], input[type="number"], select {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font-size: 0.84rem;
+  }
+  .guard-row {
+    display: grid; grid-template-columns: 1fr auto auto auto; gap: 8px;
+    align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 0.84rem;
+  }
+  .guard-row:last-child { border-bottom: none; }
+  .weather-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; }
+  .wday {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px; font-size: 0.8rem;
+  }
+  .wday .wd { font-weight: 700; margin-bottom: 4px; }
+  .wday .wrad { font-size: 1.05rem; font-weight: 700; color: var(--pv); margin: 4px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .scroll-x { overflow-x: auto; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; padding: 10px 16px; border-radius: 10px;
+    background: #1e293b; border: 1px solid #475569; font-size: 0.85rem; z-index: 99;
+    display: none; max-width: 90vw;
+  }
+  .toast.ok { border-color: #22c55e; color: #bbf7d0; }
+  .toast.err { border-color: #ef4444; color: #fecaca; }
+  @media (max-width: 600px) {
+    .guard-row { grid-template-columns: 1fr auto; }
+    .kpi-val { font-size: 1.4rem; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title">ESS-T3 エネルギー監視・制御</div>
+    <div class="badges">
+      <span id="b-conn" class="badge">接続確認中…</span>
+      <span id="b-mode" class="badge">モード: --</span>
+      <span id="b-ev" class="badge">EV: --</span>
+      <span id="b-time" class="badge">--:--:--</span>
+    </div>
+  </header>
+
+  <div class="grid-kpi">
+    <div class="card">
+      <div class="kpi-label"><span>太陽光合計</span><span style="color:var(--pv)">PV</span></div>
+      <div class="kpi-val" id="k-total-pv" style="color:var(--pv)">-- W</div>
+      <div class="kpi-sub" id="k-pv-detail">ESS直結 -- W / 別系統 -- W</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label"><span>宅内消費</span><span style="color:var(--load)">LOAD</span></div>
+      <div class="kpi-val" id="k-load" style="color:var(--load)">-- W</div>
+      <div class="kpi-sub" id="k-pcs-detail">PCS入出力 -- W</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label"><span id="k-grid-lbl">系統電力</span><span>GRID</span></div>
+      <div class="kpi-val" id="k-grid">-- W</div>
+      <div class="kpi-sub" id="k-grid-sub">積算売電 -- kWh</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label"><span>蓄電池</span><span id="k-batt-st">--</span></div>
+      <div class="kpi-val" id="k-batt-soc" style="color:var(--batt)">--%</div>
+      <div class="kpi-sub" id="k-batt-sub">-- W / 下限 --% / SOH --%</div>
+      <div class="bar-bg"><div id="k-batt-bar" class="bar-fill" style="width:0%;background:var(--batt)"></div></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label"><span>EV (V2H)</span><span id="k-ev-st">--</span></div>
+      <div class="kpi-val" id="k-ev-soc" style="color:var(--ev)">--%</div>
+      <div class="kpi-sub" id="k-ev-sub">-- W / -- kWh</div>
+      <div class="bar-bg"><div id="k-ev-bar" class="bar-fill" style="width:0%;background:var(--ev)"></div></div>
+    </div>
+  </div>
+
+  <div class="card flow-wrap">
+    <h2>リアルタイム電力フロー</h2>
+    <svg class="flow" viewBox="0 0 760 210" aria-label="電力フロー図">
+      <line x1="150" y1="105" x2="310" y2="105" stroke="#334155" stroke-width="5" stroke-linecap="round"/>
+      <line x1="450" y1="105" x2="610" y2="105" stroke="#334155" stroke-width="5" stroke-linecap="round"/>
+      <line x1="380" y1="45" x2="380" y2="75" stroke="#334155" stroke-width="5" stroke-linecap="round"/>
+      <line x1="380" y1="135" x2="380" y2="165" stroke="#334155" stroke-width="5" stroke-linecap="round"/>
+      <rect x="20" y="75" width="130" height="60" rx="12" fill="#19243d" stroke="#f43f5e" stroke-width="2" id="f-grid-box"/>
+      <text x="85" y="99" fill="#8fa3c8" font-size="12" text-anchor="middle" id="f-grid-title">系統</text>
+      <text x="85" y="121" fill="#e6eefc" font-size="15" font-weight="700" text-anchor="middle" id="f-grid-val">-- W</text>
+      <rect x="310" y="75" width="140" height="60" rx="12" fill="#19243d" stroke="#a78bfa" stroke-width="2"/>
+      <text x="380" y="99" fill="#8fa3c8" font-size="12" text-anchor="middle">宅内消費</text>
+      <text x="380" y="121" fill="#e6eefc" font-size="15" font-weight="700" text-anchor="middle" id="f-load-val">-- W</text>
+      <rect x="310" y="5" width="140" height="44" rx="10" fill="#19243d" stroke="#f5b700" stroke-width="2"/>
+      <text x="380" y="23" fill="#fde68a" font-size="11" text-anchor="middle">太陽光合計</text>
+      <text x="380" y="40" fill="#f5b700" font-size="14" font-weight="700" text-anchor="middle" id="f-pv-val">-- W</text>
+      <rect x="310" y="160" width="140" height="46" rx="10" fill="#19243d" stroke="#22c55e" stroke-width="2"/>
+      <text x="380" y="179" fill="#86efac" font-size="11" text-anchor="middle" id="f-batt-title">蓄電池 --%</text>
+      <text x="380" y="197" fill="#22c55e" font-size="14" font-weight="700" text-anchor="middle" id="f-batt-val">-- W</text>
+      <rect x="610" y="75" width="130" height="60" rx="12" fill="#19243d" stroke="#38bdf8" stroke-width="2"/>
+      <text x="675" y="99" fill="#7dd3fc" font-size="12" text-anchor="middle" id="f-ev-title">EV --%</text>
+      <text x="675" y="121" fill="#38bdf8" font-size="15" font-weight="700" text-anchor="middle" id="f-ev-val">-- W</text>
+    </svg>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>時系列グラフ</span>
+      <span class="range-btns">
+        <button data-range="1h">1時間</button>
+        <button data-range="6h">6時間</button>
+        <button data-range="24h" class="active">24時間</button>
+        <button data-range="7d">7日</button>
+      </span>
+    </h2>
+    <canvas id="chart-power" width="1100" height="240"></canvas>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--pv)"></i>PV合計</span>
+      <span><i class="dot" style="background:var(--load)"></i>宅内消費</span>
+      <span><i class="dot" style="background:var(--grid-buy)"></i>系統 (+売/-買)</span>
+      <span><i class="dot" style="background:var(--batt)"></i>蓄電池 (+充/-放)</span>
+      <span><i class="dot" style="background:var(--ev)"></i>EV (+充/-放)</span>
+    </div>
+    <canvas id="chart-soc" width="1100" height="160" style="height:150px;margin-top:12px"></canvas>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--batt)"></i>蓄電池 SOC (%)</span>
+      <span><i class="dot" style="background:var(--ev)"></i>EV SOC (%)</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span><span id="w-loc"></span> 7日間 天気・日射予報</span>
+      <span id="w-meta" style="font-size:0.78rem;color:var(--muted)">--</span>
+    </h2>
+    <div id="w-strip" class="weather-strip"></div>
+  </div>
+
+  <div class="card">
+    <h2>遠隔操作パネル（フェーズ2）</h2>
+    <div class="ctrl-grid">
+      <div class="subpanel">
+        <h3>蓄電池 運転モード・スケジュール (0xF4)</h3>
+        <div class="btn-row" style="margin-bottom:10px">
+          <button onclick="quickMode(2)" class="primary">グリーンモード</button>
+          <button onclick="quickMode(1)">売電モード</button>
+        </div>
+        <div style="font-size:0.78rem;color:var(--muted);margin-bottom:4px">売電スケジュール</div>
+        <div class="sched-row"><span>充電</span><input id="s-ch-s" type="time"><span>〜</span><input id="s-ch-e" type="time"></div>
+        <div class="sched-row"><span>放電</span><input id="s-di-s" type="time"><span>〜</span><input id="s-di-e" type="time"></div>
+        <div style="font-size:0.78rem;color:var(--muted);margin:8px 0 4px">グリーンスケジュール</div>
+        <div class="sched-row"><span>充電</span><input id="g-ch-s" type="time"><span>〜</span><input id="g-ch-e" type="time"></div>
+        <div class="sched-row"><span>放電</span><input id="g-di-s" type="time"><span>〜</span><input id="g-di-e" type="time"></div>
+        <button onclick="saveSchedule()" style="margin-top:6px;width:100%">現在のモードのまま時刻を保存</button>
+      </div>
+
+      <div class="subpanel">
+        <h3>蓄電池 直接制御・放電下限</h3>
+        <div class="btn-row" style="margin-bottom:12px">
+          <button onclick="battMode('charge','蓄電池を強制充電')">充電</button>
+          <button onclick="battMode('discharge','蓄電池を強制放電')">放電</button>
+          <button onclick="battMode('standby','蓄電池を待機')">待機</button>
+          <button onclick="battMode('auto','自動(グリーン等)へ復帰')" class="primary">自動復帰</button>
+        </div>
+        <div style="font-size:0.82rem;color:var(--muted);margin-bottom:6px">放電下限 (0xF2 / 10%刻み)</div>
+        <div class="btn-row">
+          <select id="sel-dmin">
+            <option value="0">0%</option><option value="10">10%</option><option value="20">20%</option>
+            <option value="30">30%</option><option value="40">40%</option><option value="50">50%</option>
+            <option value="60">60%</option><option value="70">70%</option><option value="80">80%</option>
+            <option value="90">90%</option><option value="100">100%</option>
+          </select>
+          <button onclick="saveDischargeMin()">放電下限を設定</button>
+        </div>
+        <h3 style="margin-top:16px">EV (V2H) 制御 (027E01:0xDA)</h3>
+        <div class="btn-row">
+          <button id="btn-ev-chg" onclick="evMode('charge','EV充電を開始')">EV充電</button>
+          <button id="btn-ev-dis" onclick="evMode('discharge','EV放電を開始')">EV放電</button>
+          <button onclick="evMode('standby','EVを停止(待機)')">停止</button>
+          <button onclick="evMode('auto','自動モードへ復帰')" class="primary">自動復帰</button>
+        </div>
+        <div id="ev-lock-note" style="font-size:0.75rem;color:var(--muted);margin-top:6px"></div>
+      </div>
+
+      <div class="subpanel">
+        <h3>ソフトウェア SOC ガードレール</h3>
+        <div class="guard-row">
+          <label><input type="checkbox" id="gr-bm-en"> 蓄電池 充電上限</label>
+          <input type="number" id="gr-bm-pct" min="10" max="100" step="5" style="width:64px">
+          <span>%</span>
+          <select id="gr-bm-act"><option value="standby">待機</option><option value="auto">自動</option></select>
+        </div>
+        <div class="guard-row">
+          <label><input type="checkbox" id="gr-em-en"> EV 充電上限</label>
+          <input type="number" id="gr-em-pct" min="10" max="100" step="5" style="width:64px">
+          <span>%</span>
+          <select id="gr-em-act"><option value="auto">自動</option><option value="standby">待機</option></select>
+        </div>
+        <div class="guard-row">
+          <label><input type="checkbox" id="gr-ed-en"> EV 放電下限</label>
+          <input type="number" id="gr-ed-pct" min="5" max="95" step="5" style="width:64px">
+          <span>%</span>
+          <select id="gr-ed-act"><option value="auto">自動</option><option value="standby">待機</option></select>
+        </div>
+        <button onclick="saveGuardrails()" style="margin-top:10px;width:100%" class="primary">ガードレールを保存</button>
+        <div style="font-size:0.74rem;color:var(--muted);margin-top:6px">※初期状態はすべて無効。閾値到達時に自動介入します。</div>
+      </div>
+
+      <div class="subpanel">
+        <h3 style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span>太陽光余剰・蓄電池優先充電</span>
+          <span id="sbp-badge" class="badge" style="font-size:0.72rem">OFF</span>
+        </h3>
+        <div id="sbp-status" style="font-size:0.78rem;color:var(--muted);margin-bottom:8px">余剰: -- W / 状態: OFF</div>
+        <div class="guard-row" style="grid-template-columns:1fr auto">
+          <label><input type="checkbox" id="sbp-en"> 機能を有効にする（0xEB動的制御）</label>
+          <span></span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>目標上限 SOC</span>
+          <input type="number" id="sbp-soc" min="20" max="100" step="5" style="width:68px">
+          <span>%</span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>開始余剰しきい値</span>
+          <input type="number" id="sbp-start" min="100" max="3000" step="50" style="width:74px">
+          <span>W</span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>停止余剰しきい値</span>
+          <input type="number" id="sbp-stop" min="0" max="2500" step="50" style="width:74px">
+          <span>W</span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>買電抑止マージン</span>
+          <input type="number" id="sbp-margin" min="0" max="1000" step="50" style="width:74px">
+          <span>W</span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>最大充電電力</span>
+          <input type="number" id="sbp-max" min="500" max="4000" step="100" style="width:74px">
+          <span>W</span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr">
+          <label><input type="checkbox" id="sbp-evonly"> EV接続時（ロック中）のみ有効</label>
+        </div>
+        <button onclick="saveSolarBattPriority()" style="margin-top:8px;width:100%" class="primary">優先充電設定を保存</button>
+        <div style="font-size:0.73rem;color:var(--muted);margin-top:6px">※OFFにすると 0xDA=自動・0xEB=4000W に自動復元します。</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>MLデータ蓄積・HDDバックアップ</span>
+      <span class="btn-row">
+        <a href="/api/export/hourly.csv?days=365"><button>1時間集計CSV</button></a>
+        <a href="/api/export/forecasts.csv?days=30"><button>気象予報CSV</button></a>
+        <button onclick="triggerBackup()">今すぐバックアップ</button>
+      </span>
+    </h2>
+    <div id="db-stats" style="font-size:0.82rem;color:var(--muted)">--</div>
+  </div>
+
+  <div class="card">
+    <h2>操作・状態変化ログ</h2>
+    <div class="scroll-x">
+      <table>
+        <thead><tr><th>時刻</th><th>実行者</th><th>操作</th><th>前 → 後</th><th>結果</th></tr></thead>
+        <tbody id="log-body"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const VENDOR_MODES = {
+  "01": "売電モード", "02": "グリーンモード", "03": "蓄電池充電",
+  "04": "強制放電", "05": "待機", "07": "EV系モード"
+};
+const BATT_CF = {"42": "充電中", "43": "放電中", "44": "待機", "40": "その他"};
+let curRange = "24h";
+let lastStatus = null;
+let scheduleDirty = false;
+let guardrailsLoaded = false;
+let sbpLoaded = false;
+
+function toast(msg, isErr=false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast " + (isErr ? "err" : "ok");
+  el.style.display = "block";
+  clearTimeout(window._tTimer);
+  window._tTimer = setTimeout(() => el.style.display = "none", 4500);
+}
+
+function fmtW(v) { return (v === null || v === undefined) ? "-- W" : `${Math.round(v).toLocaleString()} W`; }
+function fmtPct(v) { return (v === null || v === undefined) ? "--%" : `${Math.round(v)}%`; }
+
+async function postJson(url, payload) {
+  const res = await fetch(url, {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (!res.ok || data.ok === false) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function updateStatusUI(s) {
+  lastStatus = s;
+  const t = s.telemetry;
+  const bConn = document.getElementById("b-conn");
+  bConn.textContent = s.online ? "● オンライン" : "● 通信異常";
+  bConn.className = "badge " + (s.online ? "ok" : "err");
+  if (!t) return;
+
+  const modeLbl = VENDOR_MODES[t.batt_vendor_mode] || t.batt_vendor_mode || "--";
+  document.getElementById("b-mode").textContent = "モード: " + modeLbl;
+
+  const evLocked = t.ev_conn === "43";
+  const bEv = document.getElementById("b-ev");
+  bEv.textContent = evLocked ? "🔒 EV接続中(ロック)" : (t.ev_conn === "30" ? "🔓 ロック解除/未接続" : `EV: ${t.ev_conn || "--"}`);
+  bEv.className = "badge " + (evLocked ? "ev-on" : "warn");
+  document.getElementById("btn-ev-chg").disabled = !evLocked;
+  document.getElementById("btn-ev-dis").disabled = !evLocked;
+  document.getElementById("ev-lock-note").textContent = evLocked
+    ? "コネクタロック確認済み（遠隔充放電可）"
+    : "コネクタ解除/未接続のためEV充放電は無効です（物理ロックは本体パネル操作）";
+
+  document.getElementById("b-time").textContent = (t.ts_iso || "").slice(11, 19);
+  document.getElementById("k-total-pv").textContent = fmtW(t.total_pv_w);
+  document.getElementById("k-pv-detail").textContent = `ESS直結 ${fmtW(t.pv_w)} / 別系統 ${fmtW(t.ext_pv_w)}`;
+  document.getElementById("k-load").textContent = fmtW(t.load_w);
+  document.getElementById("k-pcs-detail").textContent = `PCS入出力 ${fmtW(t.pcs_net_w)}`;
+
+  const gw = t.grid_w;
+  const gVal = document.getElementById("k-grid");
+  const gLbl = document.getElementById("k-grid-lbl");
+  if (gw !== null && gw !== undefined) {
+    const isSell = gw >= 0;
+    gLbl.textContent = isSell ? "系統（売電中）" : "系統（買電中）";
+    gVal.textContent = fmtW(Math.abs(gw));
+    gVal.style.color = isSell ? "var(--grid-sell)" : "var(--grid-buy)";
+    document.getElementById("f-grid-title").textContent = isSell ? "系統(売電)" : "系統(買電)";
+    document.getElementById("f-grid-box").setAttribute("stroke", isSell ? "#34d399" : "#f43f5e");
+    document.getElementById("f-grid-val").textContent = fmtW(Math.abs(gw));
+  }
+  const soldKwh = t.pv_cum_sold_wh != null ? (t.pv_cum_sold_wh / 1000).toFixed(1) : "--";
+  document.getElementById("k-grid-sub").textContent = `積算売電 ${soldKwh} kWh`;
+
+  document.getElementById("k-batt-soc").textContent = fmtPct(t.batt_soc);
+  document.getElementById("k-batt-st").textContent = BATT_CF[t.batt_status] || "--";
+  document.getElementById("k-batt-sub").textContent = `${fmtW(t.batt_w)} / 下限 ${t.batt_discharge_min_pct ?? "--"}% / SOH ${t.batt_soh ?? "--"}%`;
+  document.getElementById("k-batt-bar").style.width = `${t.batt_soc ?? 0}%`;
+
+  document.getElementById("k-ev-soc").textContent = evLocked ? fmtPct(t.ev_soc) : "--%";
+  document.getElementById("k-ev-st").textContent = evLocked ? (t.ev_w > 50 ? "充電中" : (t.ev_w < -50 ? "放電中" : "待機")) : "未接続";
+  const evKwh = t.ev_rem_wh != null ? (t.ev_rem_wh / 1000).toFixed(1) : "--";
+  document.getElementById("k-ev-sub").textContent = `${fmtW(t.ev_w)} / ${evKwh} kWh`;
+  document.getElementById("k-ev-bar").style.width = evLocked ? `${t.ev_soc ?? 0}%` : "0%";
+
+  document.getElementById("f-pv-val").textContent = fmtW(t.total_pv_w);
+  document.getElementById("f-load-val").textContent = fmtW(t.load_w);
+  document.getElementById("f-batt-title").textContent = `蓄電池 ${fmtPct(t.batt_soc)}`;
+  document.getElementById("f-batt-val").textContent = fmtW(t.batt_w);
+  document.getElementById("f-ev-title").textContent = evLocked ? `EV ${fmtPct(t.ev_soc)}` : "EV 未接続";
+  document.getElementById("f-ev-val").textContent = fmtW(t.ev_w);
+
+  if (s.schedule && !scheduleDirty) {
+    document.getElementById("s-ch-s").value = s.schedule.sell.ch_start;
+    document.getElementById("s-ch-e").value = s.schedule.sell.ch_end;
+    document.getElementById("s-di-s").value = s.schedule.sell.di_start;
+    document.getElementById("s-di-e").value = s.schedule.sell.di_end;
+    document.getElementById("g-ch-s").value = s.schedule.green.ch_start;
+    document.getElementById("g-ch-e").value = s.schedule.green.ch_end;
+    document.getElementById("g-di-s").value = s.schedule.green.di_start;
+    document.getElementById("g-di-e").value = s.schedule.green.di_end;
+  }
+  if (document.activeElement.id !== "sel-dmin" && t.batt_discharge_min_pct != null) {
+    document.getElementById("sel-dmin").value = String(t.batt_discharge_min_pct);
+  }
+  if (s.guardrails && !guardrailsLoaded) {
+    guardrailsLoaded = true;
+    document.getElementById("gr-bm-en").checked = !!s.guardrails.batt_charge_max_pct.enabled;
+    document.getElementById("gr-bm-pct").value = s.guardrails.batt_charge_max_pct.pct;
+    document.getElementById("gr-bm-act").value = s.guardrails.batt_charge_max_pct.action;
+    document.getElementById("gr-em-en").checked = !!s.guardrails.ev_charge_max_pct.enabled;
+    document.getElementById("gr-em-pct").value = s.guardrails.ev_charge_max_pct.pct;
+    document.getElementById("gr-em-act").value = s.guardrails.ev_charge_max_pct.action;
+    document.getElementById("gr-ed-en").checked = !!s.guardrails.ev_discharge_min_pct.enabled;
+    document.getElementById("gr-ed-pct").value = s.guardrails.ev_discharge_min_pct.pct;
+    document.getElementById("gr-ed-act").value = s.guardrails.ev_discharge_min_pct.action;
+  }
+  if (s.solar_batt_priority) {
+    const sc = s.solar_batt_priority.config;
+    const st = s.solar_batt_priority.state;
+    const badge = document.getElementById("sbp-badge");
+    if (st.active) {
+      badge.textContent = "稼働中";
+      badge.className = "badge ok";
+    } else if (sc.enabled) {
+      badge.textContent = "待機中";
+      badge.className = "badge warn";
+    } else {
+      badge.textContent = "OFF";
+      badge.className = "badge";
+    }
+    const surTxt = st.surplus_w != null ? `${Math.round(st.surplus_w).toLocaleString()} W` : "-- W";
+    const tgtTxt = st.target_w != null ? ` / 制限 ${st.target_w} W` : "";
+    document.getElementById("sbp-status").textContent = `余剰: ${surTxt}${tgtTxt} / ${st.reason || "--"}`;
+    if (!sbpLoaded) {
+      sbpLoaded = true;
+      document.getElementById("sbp-en").checked = !!sc.enabled;
+      document.getElementById("sbp-soc").value = sc.target_soc_pct;
+      document.getElementById("sbp-start").value = sc.start_threshold_w;
+      document.getElementById("sbp-stop").value = sc.stop_threshold_w;
+      document.getElementById("sbp-margin").value = sc.margin_w;
+      document.getElementById("sbp-max").value = sc.max_charge_w;
+      document.getElementById("sbp-evonly").checked = !!sc.only_when_ev_connected;
+    }
+  }
+  if (s.stats) {
+    const rc = s.stats.row_counts;
+    const mb = (s.stats.db_size_bytes / 1048576).toFixed(2);
+    document.getElementById("db-stats").textContent =
+      `DBサイズ: ${mb} MB | 生データ: ${rc.telemetry}件 | 1時間集計: ${rc.hourly_summary}件 | 気象予報: ${rc.weather_forecasts}件 | 最終バックアップ: ${s.stats.last_backup_at || "未実行"} (${s.stats.last_backup_path || "-"})`;
+  }
+}
+
+function drawChart(canvasId, points, series, fixedRange=null) {
+  const cv = document.getElementById(canvasId);
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const padL = 56, padR = 14, padT = 12, padB = 24;
+  if (!points || points.length < 2) {
+    ctx.fillStyle = "#8fa3c8"; ctx.font = "14px sans-serif";
+    ctx.fillText("データ蓄積中…", W/2 - 40, H/2);
+    return;
+  }
+  let yMin = fixedRange ? fixedRange[0] : Infinity;
+  let yMax = fixedRange ? fixedRange[1] : -Infinity;
+  if (!fixedRange) {
+    for (const p of points) {
+      for (const s of series) {
+        const v = p[s.key];
+        if (v !== null && v !== undefined) {
+          if (v < yMin) yMin = v;
+          if (v > yMax) yMax = v;
+        }
+      }
+    }
+    if (!isFinite(yMin)) { yMin = 0; yMax = 1000; }
+    if (yMax === yMin) { yMax += 100; yMin -= 100; }
+    const pad = (yMax - yMin) * 0.08;
+    yMin -= pad; yMax += pad;
+  }
+  const t0 = points[0].ts_epoch, t1 = points[points.length - 1].ts_epoch;
+  const xOf = t => padL + ((t - t0) / Math.max(1, t1 - t0)) * (W - padL - padR);
+  const yOf = v => padT + (1 - (v - yMin) / (yMax - yMin)) * (H - padT - padB);
+
+  ctx.strokeStyle = "#253456"; ctx.lineWidth = 1;
+  ctx.fillStyle = "#8fa3c8"; ctx.font = "11px sans-serif";
+  for (let i = 0; i <= 4; i++) {
+    const val = yMin + (yMax - yMin) * (i / 4);
+    const y = yOf(val);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillText(Math.round(val).toString(), 6, y + 4);
+  }
+  if (yMin < 0 && yMax > 0) {
+    ctx.strokeStyle = "#475569"; ctx.beginPath(); ctx.moveTo(padL, yOf(0)); ctx.lineTo(W - padR, yOf(0)); ctx.stroke();
+  }
+  for (const i of [0, Math.floor(points.length/2), points.length - 1]) {
+    const p = points[i];
+    const lbl = curRange === "7d" ? p.ts_iso.slice(5, 13) : p.ts_iso.slice(11, 16);
+    ctx.fillText(lbl, Math.max(padL, Math.min(W - 44, xOf(p.ts_epoch) - 18)), H - 6);
+  }
+  for (const s of series) {
+    ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.beginPath();
+    let started = false;
+    for (const p of points) {
+      const v = p[s.key];
+      if (v === null || v === undefined) { started = false; continue; }
+      const x = xOf(p.ts_epoch), y = yOf(v);
+      if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+    }
+    ctx.stroke();
+  }
+}
+
+async function refreshAll() {
+  try {
+    const [s, h, l] = await Promise.all([
+      fetch("/api/status").then(r => r.json()),
+      fetch(`/api/history?range=${curRange}`).then(r => r.json()),
+      fetch("/api/logs?limit=20").then(r => r.json()),
+    ]);
+    updateStatusUI(s);
+    drawChart("chart-power", h.points, [
+      {key: "total_pv_w", color: "#f5b700"},
+      {key: "load_w", color: "#a78bfa"},
+      {key: "grid_w", color: "#f43f5e"},
+      {key: "batt_w", color: "#22c55e"},
+      {key: "ev_w", color: "#38bdf8"},
+    ]);
+    drawChart("chart-soc", h.points, [
+      {key: "batt_soc", color: "#22c55e"},
+      {key: "ev_soc", color: "#38bdf8"},
+    ], [0, 100]);
+    const tbody = document.getElementById("log-body");
+    tbody.innerHTML = (l.logs || []).map(r => `
+      <tr>
+        <td>${(r.ts_iso || "").slice(5, 19).replace("T", " ")}</td>
+        <td>${r.actor}</td>
+        <td>${r.action}</td>
+        <td>${r.before_val ?? "-"} → ${r.after_val ?? r.requested_val ?? "-"}</td>
+        <td>${r.ok ? "✅" : "❌ " + (r.detail || "")}</td>
+      </tr>`).join("");
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function refreshWeather() {
+  try {
+    const w = await fetch("/api/weather").then(r => r.json());
+    document.getElementById("w-loc").textContent = w.location_name || "";
+    document.getElementById("w-meta").textContent = w.issued_at
+      ? `${w.primary_source} / 更新 ${w.issued_at.slice(5,16).replace("T"," ")}`
+      : "予報未取得";
+    document.getElementById("w-strip").innerHTML = (w.daily || []).map(d => `
+      <div class="wday">
+        <div class="wd">${d.date.slice(5)}</div>
+        <div class="wrad">${d.radiation_kwh_m2} <span style="font-size:0.72rem;color:var(--muted)">kWh/m²</span></div>
+        <div>雲量 ${d.cloud_daytime_pct ?? "--"}% / ${d.sunshine_hours}h</div>
+        <div>${d.temp_min_c ?? "--"}〜${d.temp_max_c ?? "--"}°C</div>
+        <div style="color:var(--muted);font-size:0.73rem;margin-top:3px">${d.jma_weather || ""}</div>
+      </div>`).join("");
+  } catch (e) { console.error(e); }
+}
+
+function readSchedInputs() {
+  return {
+    sell: {
+      ch_start: document.getElementById("s-ch-s").value,
+      ch_end: document.getElementById("s-ch-e").value,
+      di_start: document.getElementById("s-di-s").value,
+      di_end: document.getElementById("s-di-e").value,
+    },
+    green: {
+      ch_start: document.getElementById("g-ch-s").value,
+      ch_end: document.getElementById("g-ch-e").value,
+      di_start: document.getElementById("g-di-s").value,
+      di_end: document.getElementById("g-di-e").value,
+    }
+  };
+}
+
+async function quickMode(mode) {
+  const lbl = mode === 1 ? "売電モード" : "グリーンモード";
+  if (!confirm(`運転モードを「${lbl}」に切り替えますか？`)) return;
+  try {
+    await postJson("/api/control/mode_schedule", {active_mode: mode});
+    toast(`${lbl}に切り替えました`);
+    scheduleDirty = false;
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveSchedule() {
+  const curMode = lastStatus?.schedule?.active_mode || 2;
+  if (!confirm("充放電スケジュール (0xF4) をESS-T3に書き込みますか？")) return;
+  try {
+    await postJson("/api/control/mode_schedule", {active_mode: curMode, ...readSchedInputs()});
+    toast("スケジュールを保存しました");
+    scheduleDirty = false;
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveDischargeMin() {
+  const pct = Number(document.getElementById("sel-dmin").value);
+  if (!confirm(`蓄電池の放電下限を ${pct}% に設定しますか？`)) return;
+  try {
+    await postJson("/api/control/battery_discharge_min", {pct});
+    toast(`放電下限を ${pct}% に設定しました`);
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function battMode(mode, label) {
+  if (!confirm(`${label} を実行しますか？`)) return;
+  try {
+    await postJson("/api/control/battery_mode", {mode});
+    toast(`${label} 完了`);
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function evMode(mode, label) {
+  if (!confirm(`${label} を実行しますか？`)) return;
+  try {
+    await postJson("/api/control/ev_mode", {mode});
+    toast(`${label} 完了`);
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveGuardrails() {
+  const payload = {
+    batt_charge_max_pct: {
+      enabled: document.getElementById("gr-bm-en").checked,
+      pct: Number(document.getElementById("gr-bm-pct").value),
+      action: document.getElementById("gr-bm-act").value,
+    },
+    ev_charge_max_pct: {
+      enabled: document.getElementById("gr-em-en").checked,
+      pct: Number(document.getElementById("gr-em-pct").value),
+      action: document.getElementById("gr-em-act").value,
+    },
+    ev_discharge_min_pct: {
+      enabled: document.getElementById("gr-ed-en").checked,
+      pct: Number(document.getElementById("gr-ed-pct").value),
+      action: document.getElementById("gr-ed-act").value,
+    }
+  };
+  try {
+    await postJson("/api/guardrails", payload);
+    toast("ガードレール設定を保存しました");
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveSolarBattPriority() {
+  const enabled = document.getElementById("sbp-en").checked;
+  if (enabled && !confirm("太陽光余剰・蓄電池優先充電（0xEB 動的制御）を有効にしますか？\n余剰がある間、EVより先に蓄電池へ充電します。")) return;
+  const payload = {
+    enabled,
+    target_soc_pct: Number(document.getElementById("sbp-soc").value),
+    start_threshold_w: Number(document.getElementById("sbp-start").value),
+    stop_threshold_w: Number(document.getElementById("sbp-stop").value),
+    margin_w: Number(document.getElementById("sbp-margin").value),
+    max_charge_w: Number(document.getElementById("sbp-max").value),
+    only_when_ev_connected: document.getElementById("sbp-evonly").checked,
+  };
+  try {
+    await postJson("/api/solar_batt_priority", payload);
+    sbpLoaded = false;
+    toast(enabled ? "太陽光余剰・蓄電池優先充電を有効化しました" : "太陽光余剰・蓄電池優先充電を無効化・復元しました");
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function triggerBackup() {
+  try {
+    const res = await postJson("/api/admin/backup", {});
+    toast(`バックアップ完了: ${res.backup_path}`);
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+document.querySelectorAll(".range-btns button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".range-btns button").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    curRange = btn.dataset.range;
+    refreshAll();
+  });
+});
+document.querySelectorAll('input[type="time"]').forEach(el => {
+  el.addEventListener("input", () => scheduleDirty = true);
+});
+
+refreshAll();
+refreshWeather();
+setInterval(refreshAll, 10000);
+setInterval(refreshWeather, 300000);
+</script>
+</body>
+</html>
