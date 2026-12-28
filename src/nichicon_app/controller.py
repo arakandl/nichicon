@@ -152,6 +152,7 @@ class EssController:
         self._sbp_last_surplus_w: int | None = None
         self._ev_discharge_limit_w: int | None = None
         self._ev_ec_limited = False
+        self._prev_ev_conn: str | None = None
         self._ev_last_connected: dict[str, Any] | None = db.get_setting("ev_last_connected")
         self._ev_departed: dict[str, Any] | None = db.get_setting("ev_departed")
 
@@ -305,6 +306,7 @@ class EssController:
             else:
                 self._ev_discharge_limit_w = None
 
+        self._evaluate_command_queue(sample)
         self._evaluate_guardrails(sample)
         self._evaluate_solar_batt_priority(sample)
         self._track_ev_trip(sample)
@@ -499,6 +501,268 @@ class EssController:
         with self._el_lock:
             edt = struct.pack("!I", watts)
             return self._client.set_property(self.config.target_ip, EOJ_EV, 0xEC, edt)
+
+    def set_ev_discharge_limit(self, watts: int, actor: str = "web_ui") -> dict[str, Any]:
+        if isinstance(watts, bool) or not isinstance(watts, int) or not (0 <= watts <= EV_DEFAULT_DISCHARGE_LIMIT_W):
+            raise ValueError(f"EV放電上限は 0〜{EV_DEFAULT_DISCHARGE_LIMIT_W} W の整数で指定してください")
+        before_w = self._ev_discharge_limit_w
+        ok, resp_esv = self._set_ev_discharge_power_locked(watts)
+        detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}"
+        if ok:
+            with self._state_lock:
+                self._ev_discharge_limit_w = watts
+                self._ev_ec_limited = watts == 0
+        self.db.log_control(
+            actor=actor,
+            action=f"set_ev_discharge_limit:{watts}W",
+            eoj="027E01",
+            epc="0xEC",
+            before_val=str(before_w) if before_w is not None else None,
+            requested_val=str(watts),
+            after_val=str(watts) if ok else None,
+            ok=ok,
+            detail=detail,
+        )
+        return {"ok": ok, "before": before_w, "requested": watts, "after": watts if ok else None, "detail": detail}
+
+    def _validate_queue_action(self, action: str, params: dict[str, Any]) -> None:
+        if action == "update_guardrails":
+            allowed_by_key = {
+                "batt_charge_max_pct": {"standby", "auto"},
+                "ev_charge_max_pct": {"standby", "auto"},
+                "ev_discharge_min_pct": {"ec_zero", "auto", "standby"},
+            }
+            if not params:
+                raise ValueError("update_guardrails params must be non-empty")
+            for k, item in params.items():
+                if k not in allowed_by_key or not isinstance(item, dict):
+                    raise ValueError(f"Invalid guardrail entry: {k}")
+                if "pct" in item:
+                    pct = item["pct"]
+                    if isinstance(pct, bool) or not isinstance(pct, int) or not (5 <= pct <= 100):
+                        raise ValueError(f"{k}.pct must be an integer between 5 and 100")
+                if "action" in item and str(item["action"]) not in allowed_by_key[k]:
+                    raise ValueError(f"{k}.action must be one of {sorted(allowed_by_key[k])}")
+        elif action == "set_battery_discharge_min":
+            raw_pct = params["pct"]
+            if isinstance(raw_pct, bool):
+                raise ValueError("pct must be an integer")
+            pct = int(raw_pct)
+            if not (0 <= pct <= 100) or (pct % 10 != 0):
+                raise ValueError("pct must be between 0 and 100 in steps of 10")
+        elif action == "set_battery_mode":
+            if params.get("mode") not in BATT_MODE_MAP:
+                raise ValueError(f"mode must be one of {list(BATT_MODE_MAP)}")
+        elif action == "set_ev_mode":
+            mode = params.get("mode")
+            if mode not in EV_MODE_MAP and mode != "auto":
+                raise ValueError(f"mode must be one of {list(EV_MODE_MAP) + ['auto']}")
+        elif action == "set_mode_and_schedule":
+            raw_mode = params["active_mode"]
+            if isinstance(raw_mode, bool) or int(raw_mode) not in (1, 2):
+                raise ValueError("active_mode must be 1 (sell) or 2 (green)")
+        elif action == "update_solar_batt_priority":
+            int_bounds = {
+                "target_soc_pct": (20, 100),
+                "start_threshold_w": (100, 3000),
+                "stop_threshold_w": (0, 2500),
+                "margin_w": (0, 1000),
+                "max_charge_w": (500, 4000),
+            }
+            for k, (lo, hi) in int_bounds.items():
+                if k in params:
+                    val = params[k]
+                    if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                        raise ValueError(f"{k} must be an integer between {lo} and {hi}")
+            cur_sbp = self.db.get_solar_batt_priority()
+            start_w = params.get("start_threshold_w", cur_sbp["start_threshold_w"])
+            stop_w = params.get("stop_threshold_w", cur_sbp["stop_threshold_w"])
+            if stop_w >= start_w:
+                raise ValueError("stop_threshold_w must be less than start_threshold_w")
+        elif action == "set_ev_discharge_limit":
+            raw_w = params["watts"]
+            if isinstance(raw_w, bool):
+                raise ValueError("watts must be an integer")
+            watts = int(raw_w)
+            if not (0 <= watts <= EV_DEFAULT_DISCHARGE_LIMIT_W):
+                raise ValueError(f"watts must be between 0 and {EV_DEFAULT_DISCHARGE_LIMIT_W}")
+        else:
+            raise ValueError(f"Unsupported queue action: {action}")
+
+    def enqueue_command(self, payload: dict[str, Any], actor: str = "api") -> dict[str, Any]:
+        label = str(payload.get("label", ""))
+        action = str(payload.get("action", ""))
+        params = payload.get("params")
+        if not isinstance(params, dict):
+            raise ValueError("params must be a JSON object")
+        conditions = payload.get("conditions")
+        if conditions is None:
+            conditions = {}
+        not_before = payload.get("not_before")
+        expires_at = payload.get("expires_at")
+        created_by = str(payload.get("created_by") or actor)
+
+        self._validate_queue_action(action, params)
+        cmd = self.db.enqueue_command(
+            label=label,
+            action=action,
+            params=params,
+            conditions=conditions,
+            not_before=not_before,
+            expires_at=expires_at,
+            created_by=created_by,
+        )
+        self.db.log_control(
+            actor=actor,
+            action="enqueue_command",
+            requested_val=f"#{cmd['id']} {cmd['label']}",
+            ok=True,
+            detail=f"action={cmd['action']}",
+        )
+        return cmd
+
+    def cancel_command(self, cmd_id: int, actor: str = "web_ui") -> bool:
+        ok = self.db.cancel_command(cmd_id)
+        if ok:
+            self.db.log_control(
+                actor=actor,
+                action="cancel_command",
+                requested_val=f"#{cmd_id}",
+                ok=True,
+            )
+        return ok
+
+    def _conditions_met(
+        self,
+        conditions: dict[str, Any],
+        sample: dict[str, Any],
+        prev_ev_conn: str | None,
+    ) -> bool:
+        for key, val in conditions.items():
+            if key == "ev_conn":
+                if sample.get("ev_conn") != val:
+                    return False
+            elif key == "ev_reconnected":
+                if val and not (prev_ev_conn == "30" and sample.get("ev_conn") == "43"):
+                    return False
+            elif key == "batt_vendor_mode":
+                if sample.get("batt_vendor_mode") != val:
+                    return False
+            elif key == "batt_soc_gte":
+                soc = sample.get("batt_soc")
+                if soc is None or soc < val:
+                    return False
+            elif key == "batt_soc_lte":
+                soc = sample.get("batt_soc")
+                if soc is None or soc > val:
+                    return False
+            elif key == "ev_soc_gte":
+                soc = sample.get("ev_soc")
+                if sample.get("ev_conn") != "43" or soc is None or soc < val:
+                    return False
+            elif key == "ev_soc_lte":
+                soc = sample.get("ev_soc")
+                if sample.get("ev_conn") != "43" or soc is None or soc > val:
+                    return False
+            elif key == "total_pv_w_gte":
+                pv = sample.get("total_pv_w")
+                if pv is None or pv < val:
+                    return False
+            elif key == "total_pv_w_lte":
+                pv = sample.get("total_pv_w")
+                if pv is None or pv > val:
+                    return False
+            elif key in ("surplus_w_gte", "surplus_w_lte"):
+                pv = sample.get("total_pv_w")
+                load = sample.get("load_w")
+                if pv is None or load is None:
+                    return False
+                surplus = pv - load
+                if key == "surplus_w_gte" and surplus < val:
+                    return False
+                if key == "surplus_w_lte" and surplus > val:
+                    return False
+            else:
+                return False
+        return True
+
+    def _execute_queued_command(self, cmd: dict[str, Any]) -> tuple[bool, str]:
+        action = cmd["action"]
+        params = cmd["params"]
+        actor = f"queue:#{cmd['id']}"
+        try:
+            if action == "update_guardrails":
+                updated = self.update_guardrails(params, actor=actor)
+                return True, json.dumps(updated, ensure_ascii=False)
+            if action == "set_battery_discharge_min":
+                res = self.set_battery_discharge_min(int(params["pct"]), actor=actor)
+                return bool(res.get("ok")), str(res.get("detail", ""))
+            if action == "set_battery_mode":
+                res = self.set_battery_mode(str(params["mode"]), actor=actor)
+                return bool(res.get("ok")), str(res.get("detail", ""))
+            if action == "set_ev_mode":
+                res = self.set_ev_mode(str(params["mode"]), actor=actor)
+                return bool(res.get("ok")), str(res.get("detail", ""))
+            if action == "set_mode_and_schedule":
+                res = self.set_mode_and_schedule(
+                    int(params["active_mode"]),
+                    sell=params.get("sell"),
+                    green=params.get("green"),
+                    actor=actor,
+                )
+                return bool(res.get("ok")), str(res.get("detail", ""))
+            if action == "update_solar_batt_priority":
+                res = self.update_solar_batt_priority(params, actor=actor)
+                return True, json.dumps(res.get("config", {}), ensure_ascii=False)
+            if action == "set_ev_discharge_limit":
+                res = self.set_ev_discharge_limit(int(params["watts"]), actor=actor)
+                return bool(res.get("ok")), str(res.get("detail", ""))
+            return False, f"Unknown action: {action}"
+        except Exception as exc:
+            return False, str(exc)
+
+    def _evaluate_command_queue(self, sample: dict[str, Any]) -> None:
+        prev_ev_conn = self._prev_ev_conn
+        try:
+            now_epoch = sample["ts_epoch"]
+            exec_iso = sample.get("ts_iso") or datetime.fromtimestamp(now_epoch, tz=JST).isoformat(timespec="seconds")
+            pending = self.db.get_pending_commands()
+            for cmd in pending:
+                if now_epoch > cmd["expires_epoch"]:
+                    self.db.update_command_status(
+                        cmd["id"],
+                        "expired",
+                        executed_iso=exec_iso,
+                        result_detail="expired before conditions matched",
+                    )
+                    self.db.log_control(
+                        actor=f"queue:#{cmd['id']}",
+                        action="command_expired",
+                        requested_val=cmd["label"],
+                        ok=False,
+                        detail=f"expires_at={cmd['expires_iso']}",
+                    )
+                    continue
+                if cmd["not_before_epoch"] is not None and now_epoch < cmd["not_before_epoch"]:
+                    continue
+                if not self._conditions_met(cmd["conditions"], sample, prev_ev_conn):
+                    continue
+                ok, detail = self._execute_queued_command(cmd)
+                self.db.update_command_status(
+                    cmd["id"],
+                    "executed" if ok else "failed",
+                    executed_iso=exec_iso,
+                    result_detail=detail,
+                )
+                self.db.log_control(
+                    actor=f"queue:#{cmd['id']}",
+                    action=f"command_{'executed' if ok else 'failed'}:{cmd['action']}",
+                    requested_val=cmd["label"],
+                    ok=ok,
+                    detail=detail,
+                )
+        finally:
+            self._prev_ev_conn = sample.get("ev_conn")
 
     def restore_ev_discharge_limit(
         self,

@@ -99,6 +99,12 @@ def make_server(config: AppConfig, db: Database, controller: EssController) -> T
                     self._send_json(HTTPStatus.OK, {"logs": db.get_control_logs(limit)})
                     return
 
+                if path == "/api/queue":
+                    status = qs.get("status", [None])[0]
+                    limit = int(qs.get("limit", ["30"])[0])
+                    self._send_json(HTTPStatus.OK, {"commands": db.list_commands(status=status, limit=limit)})
+                    return
+
                 if path == "/api/daily":
                     days = int(qs.get("days", ["90"])[0])
                     self._send_json(HTTPStatus.OK, {
@@ -169,6 +175,21 @@ def make_server(config: AppConfig, db: Database, controller: EssController) -> T
                     self._send_json(HTTPStatus.OK, {"ok": True, "solar_batt_priority": sbp})
                     return
 
+                if path == "/api/queue":
+                    actor = str(body.get("created_by") or "api")
+                    cmd = controller.enqueue_command(body, actor=actor)
+                    self._send_json(HTTPStatus.CREATED, {"ok": True, "command": cmd})
+                    return
+
+                if path == "/api/queue/cancel":
+                    cid = int(body["id"])
+                    ok = controller.cancel_command(cid, actor="web_ui")
+                    self._send_json(
+                        HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND,
+                        {"ok": ok, "id": cid} if ok else {"ok": False, "error": "Pending command not found"},
+                    )
+                    return
+
                 if path == "/api/admin/backup":
                     res = controller.run_manual_backup()
                     self._send_json(HTTPStatus.OK, res)
@@ -179,6 +200,25 @@ def make_server(config: AppConfig, db: Database, controller: EssController) -> T
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
                 log.warning("POST %s failed: %s", path, exc)
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            try:
+                if path.startswith("/api/queue/"):
+                    cid = int(path.removeprefix("/api/queue/").strip("/"))
+                    ok = controller.cancel_command(cid, actor="web_ui")
+                    self._send_json(
+                        HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND,
+                        {"ok": ok, "id": cid} if ok else {"ok": False, "error": "Pending command not found"},
+                    )
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                log.warning("DELETE %s failed: %s", path, exc)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     server = ThreadingHTTPServer((config.http_host, config.http_port), Handler)

@@ -446,6 +446,191 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
         self.assertEqual(trips[0]["used_wh"], 8700)
         self.assertAlmostEqual(trips[0]["away_minutes"], 62.0, places=1)
 
+    def test_command_queue_validation_execution_expiry_cancel(self):
+        cfg = AppConfig(db_path=self.db_path, backup_dir=self.backup_dir)
+        ctrl = EssController(cfg, self.db)
+
+        # Validation failures
+        with self.assertRaises(ValueError):
+            ctrl.enqueue_command({"label": "bad", "action": "unknown_action", "params": {}})
+        with self.assertRaises(ValueError):
+            ctrl.enqueue_command({
+                "label": "bad cond",
+                "action": "set_battery_mode",
+                "params": {"mode": "auto"},
+                "conditions": {"bogus": 1},
+            })
+        with self.assertRaises(ValueError):
+            ctrl.enqueue_command({
+                "label": "bool threshold",
+                "action": "set_battery_mode",
+                "params": {"mode": "auto"},
+                "conditions": {"batt_soc_gte": True},
+            })
+        with self.assertRaises(ValueError):
+            ctrl.enqueue_command({
+                "label": "bad window",
+                "action": "set_battery_mode",
+                "params": {"mode": "auto"},
+                "not_before": "2026-12-29T18:00:00+09:00",
+                "expires_at": "2026-12-29T17:00:00+09:00",
+            })
+        with self.assertRaises(ValueError):
+            ctrl.enqueue_command({
+                "label": "bad step",
+                "action": "set_battery_discharge_min",
+                "params": {"pct": 25},
+            })
+
+        def sample(ts_iso: str, ev_conn: str, ev_soc: int | None = 60, batt_soc: int = 50):
+            dt = datetime.fromisoformat(ts_iso)
+            return {
+                "ts_iso": ts_iso,
+                "ts_epoch": dt.timestamp(),
+                "ev_conn": ev_conn,
+                "ev_soc": ev_soc,
+                "batt_soc": batt_soc,
+                "total_pv_w": 0,
+                "load_w": 1000,
+                "batt_vendor_mode": "02",
+            }
+
+        # Exact user scenario: after 18:00, when EV connects, set EV discharge min guardrail to 40% ec_zero
+        cmd = ctrl.enqueue_command({
+            "label": "18時以降EV接続でEV放電下限40%",
+            "not_before": "2026-12-29T18:00:00+09:00",
+            "expires_at": "2026-12-30T06:00:00+09:00",
+            "conditions": {"ev_conn": "43"},
+            "action": "update_guardrails",
+            "params": {"ev_discharge_min_pct": {"enabled": True, "pct": 40, "action": "ec_zero"}},
+        })
+        self.assertEqual(cmd["status"], "pending")
+
+        # Before 18:00 even with EV connected -> does NOT fire
+        ctrl._evaluate_command_queue(sample("2026-12-29T17:59:00+09:00", "43"))
+        self.assertEqual(self.db.list_commands()[0]["status"], "pending")
+        self.assertFalse(self.db.get_guardrails()["ev_discharge_min_pct"]["enabled"])
+
+        # After 18:00 with EV disconnected -> does NOT fire
+        ctrl._evaluate_command_queue(sample("2026-12-29T18:05:00+09:00", "30"))
+        self.assertEqual(self.db.list_commands()[0]["status"], "pending")
+
+        # After 18:00 with EV connected -> fires once and updates DB guardrails
+        ctrl._evaluate_command_queue(sample("2026-12-29T18:10:00+09:00", "43"))
+        gr = self.db.get_guardrails()["ev_discharge_min_pct"]
+        self.assertEqual(gr, {"enabled": True, "pct": 40, "action": "ec_zero"})
+        done = [c for c in self.db.list_commands() if c["id"] == cmd["id"]][0]
+        self.assertEqual(done["status"], "executed")
+
+        # Edge-triggered ev_reconnected: does NOT fire while staying connected, fires on 30 -> 43
+        ctrl.set_battery_mode = MagicMock(return_value={"ok": True, "detail": "ok"})  # type: ignore[method-assign]
+        rec_cmd = ctrl.enqueue_command({
+            "label": "EV再接続で自動復帰",
+            "not_before": "2026-12-29T18:00:00+09:00",
+            "expires_at": "2026-12-30T06:00:00+09:00",
+            "conditions": {"ev_reconnected": True},
+            "action": "set_battery_mode",
+            "params": {"mode": "auto"},
+        })
+        ctrl._evaluate_command_queue(sample("2026-12-29T18:11:00+09:00", "43"))
+        ctrl.set_battery_mode.assert_not_called()
+        ctrl._evaluate_command_queue(sample("2026-12-29T18:12:00+09:00", "30"))
+        ctrl.set_battery_mode.assert_not_called()
+        ctrl._evaluate_command_queue(sample("2026-12-29T18:15:00+09:00", "43"))
+        ctrl.set_battery_mode.assert_called_once_with("auto", actor=f"queue:#{rec_cmd['id']}")
+
+        # Expiration
+        exp_cmd = ctrl.enqueue_command({
+            "label": "expired test",
+            "not_before": "2026-12-29T18:00:00+09:00",
+            "expires_at": "2026-12-29T19:00:00+09:00",
+            "conditions": {"ev_conn": "43"},
+            "action": "set_battery_mode",
+            "params": {"mode": "standby"},
+        })
+        ctrl.set_battery_mode.reset_mock()
+        ctrl._evaluate_command_queue(sample("2026-12-29T19:05:00+09:00", "43"))
+        ctrl.set_battery_mode.assert_not_called()
+        exp_row = [c for c in self.db.list_commands() if c["id"] == exp_cmd["id"]][0]
+        self.assertEqual(exp_row["status"], "expired")
+
+        # Cancellation
+        can_cmd = ctrl.enqueue_command({
+            "label": "cancel test",
+            "not_before": "2026-12-29T18:00:00+09:00",
+            "expires_at": "2026-12-30T06:00:00+09:00",
+            "conditions": {"ev_conn": "43"},
+            "action": "set_battery_mode",
+            "params": {"mode": "standby"},
+        })
+        self.assertTrue(ctrl.cancel_command(can_cmd["id"]))
+        self.assertFalse(ctrl.cancel_command(can_cmd["id"]))
+        ctrl._evaluate_command_queue(sample("2026-12-29T19:10:00+09:00", "43"))
+        ctrl.set_battery_mode.assert_not_called()
+        can_row = [c for c in self.db.list_commands() if c["id"] == can_cmd["id"]][0]
+        self.assertEqual(can_row["status"], "cancelled")
+
+    def test_command_queue_http_api(self):
+        import json
+        import threading
+        from urllib.request import Request, urlopen
+        from nichicon_app.server import make_server
+
+        cfg = AppConfig(
+            http_host="127.0.0.1",
+            http_port=0,
+            db_path=self.db_path,
+            backup_dir=self.backup_dir,
+        )
+        ctrl = EssController(cfg, self.db)
+        srv = make_server(cfg, self.db, ctrl)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            req = Request(
+                f"{base}/api/queue",
+                data=json.dumps({
+                    "label": "HTTPテスト予約",
+                    "not_before": "2026-12-29T18:00:00+09:00",
+                    "expires_at": "2026-12-30T06:00:00+09:00",
+                    "conditions": {"ev_conn": "43"},
+                    "action": "update_guardrails",
+                    "params": {"ev_discharge_min_pct": {"enabled": True, "pct": 40, "action": "ec_zero"}},
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req) as resp:
+                self.assertEqual(resp.status, 201)
+                created = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(created["ok"])
+                cid = created["command"]["id"]
+
+            with urlopen(f"{base}/api/queue") as resp:
+                self.assertEqual(resp.status, 200)
+                listed = json.loads(resp.read().decode("utf-8"))["commands"]
+                self.assertEqual(len(listed), 1)
+                self.assertEqual(listed[0]["status"], "pending")
+
+            cancel_req = Request(
+                f"{base}/api/queue/cancel",
+                data=json.dumps({"id": cid}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(cancel_req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
+            with urlopen(f"{base}/api/queue") as resp:
+                listed2 = json.loads(resp.read().decode("utf-8"))["commands"]
+                self.assertEqual(listed2[0]["status"], "cancelled")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 class TestConfig(unittest.TestCase):
     def test_load_dotenv_and_from_env(self):

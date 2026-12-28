@@ -371,6 +371,19 @@
   </div>
 
   <div class="card">
+    <h2>
+      <span>予約コマンドキュー</span>
+      <span id="q-count" class="badge">待機中 0件</span>
+    </h2>
+    <div class="scroll-x">
+      <table>
+        <thead><tr><th>ID</th><th>内容</th><th>有効時間帯</th><th>条件</th><th>状態</th><th>操作</th></tr></thead>
+        <tbody id="queue-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>操作・状態変化ログ</h2>
     <div class="scroll-x">
       <table>
@@ -406,6 +419,29 @@ function toast(msg, isErr=false) {
 
 function fmtW(v) { return (v === null || v === undefined) ? "-- W" : `${Math.round(v).toLocaleString()} W`; }
 function fmtPct(v) { return (v === null || v === undefined) ? "--%" : `${Math.round(v)}%`; }
+function escHtml(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function fmtQueueConditions(cond) {
+  if (!cond || Object.keys(cond).length === 0) return "時刻のみ";
+  const parts = [];
+  if (cond.ev_conn === "43") parts.push("EV接続");
+  if (cond.ev_conn === "30") parts.push("EV未接続");
+  if (cond.ev_reconnected) parts.push("EV再接続");
+  if (cond.batt_soc_gte != null) parts.push(`蓄電池SOC>=${cond.batt_soc_gte}%`);
+  if (cond.batt_soc_lte != null) parts.push(`蓄電池SOC<=${cond.batt_soc_lte}%`);
+  if (cond.ev_soc_gte != null) parts.push(`EV SOC>=${cond.ev_soc_gte}%`);
+  if (cond.ev_soc_lte != null) parts.push(`EV SOC<=${cond.ev_soc_lte}%`);
+  if (cond.total_pv_w_gte != null) parts.push(`PV>=${cond.total_pv_w_gte}W`);
+  if (cond.total_pv_w_lte != null) parts.push(`PV<=${cond.total_pv_w_lte}W`);
+  if (cond.surplus_w_gte != null) parts.push(`余剰>=${cond.surplus_w_gte}W`);
+  if (cond.surplus_w_lte != null) parts.push(`余剰<=${cond.surplus_w_lte}W`);
+  if (cond.batt_vendor_mode) parts.push(`モード=${VENDOR_MODES[cond.batt_vendor_mode] || cond.batt_vendor_mode}`);
+  return parts.join(" / ") || "時刻のみ";
+}
+const QUEUE_STATUS_LBL = {
+  pending: "⏳ 待機中", executed: "✅ 実行済", cancelled: "取消済", expired: "期限切れ", failed: "❌ 失敗"
+};
 
 async function postJson(url, payload) {
   const res = await fetch(url, {
@@ -605,11 +641,12 @@ function drawChart(canvasId, points, series, fixedRange=null) {
 
 async function refreshAll() {
   try {
-    const [s, h, l, d] = await Promise.all([
+    const [s, h, l, d, q] = await Promise.all([
       fetch("/api/status").then(r => r.json()),
       fetch(`/api/history?range=${curRange}`).then(r => r.json()),
       fetch("/api/logs?limit=20").then(r => r.json()),
       fetch("/api/daily?days=90").then(r => r.json()),
+      fetch("/api/queue?limit=20").then(r => r.json()),
     ]);
     updateStatusUI(s);
     drawTempLoadScatter(d.daily || []);
@@ -638,6 +675,32 @@ async function refreshAll() {
       {key: "batt_soc", color: "#22c55e"},
       {key: "ev_soc", color: "#38bdf8"},
     ], [0, 100]);
+    const cmds = q.commands || [];
+    const pendingCount = cmds.filter(c => c.status === "pending").length;
+    const qCount = document.getElementById("q-count");
+    qCount.textContent = `待機中 ${pendingCount}件`;
+    qCount.className = "badge " + (pendingCount > 0 ? "warn" : "");
+    const qbody = document.getElementById("queue-body");
+    qbody.innerHTML = cmds.length === 0
+      ? `<tr><td colspan="6" style="color:var(--muted)">予約中のコマンドはありません</td></tr>`
+      : cmds.map(c => {
+          const nb = c.not_before_iso ? c.not_before_iso.slice(5, 16).replace("T", " ") : "即時";
+          const exp = c.expires_iso ? c.expires_iso.slice(5, 16).replace("T", " ") : "-";
+          const btn = c.status === "pending"
+            ? `<button class="danger" style="padding:4px 8px;font-size:0.78rem" onclick="cancelQueuedCommand(${c.id})">取消</button>`
+            : "";
+          const det = (c.status !== "pending" && c.result_detail)
+            ? `<div style="font-size:0.72rem;color:var(--muted)">${escHtml(c.result_detail.slice(0, 60))}</div>`
+            : "";
+          return `<tr>
+            <td>#${c.id}</td>
+            <td>${escHtml(c.label)}${det}</td>
+            <td style="white-space:nowrap">${nb} 〜 ${exp}</td>
+            <td>${escHtml(fmtQueueConditions(c.conditions))}</td>
+            <td style="white-space:nowrap">${QUEUE_STATUS_LBL[c.status] || escHtml(c.status)}</td>
+            <td>${btn}</td>
+          </tr>`;
+        }).join("");
     const tbody = document.getElementById("log-body");
     tbody.innerHTML = (l.logs || []).map(r => `
       <tr>
@@ -832,6 +895,15 @@ async function triggerBackup() {
   try {
     const res = await postJson("/api/admin/backup", {});
     toast(`バックアップ完了: ${res.backup_path}`);
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function cancelQueuedCommand(id) {
+  if (!confirm(`予約 #${id} を取り消しますか？`)) return;
+  try {
+    await postJson("/api/queue/cancel", {id});
+    toast(`予約 #${id} を取り消しました`);
     refreshAll();
   } catch (e) { toast(e.message, true); }
 }

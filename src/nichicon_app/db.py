@@ -32,6 +32,33 @@ DEFAULT_SOLAR_BATT_PRIORITY: dict[str, Any] = {
     "only_when_ev_connected": True,
 }
 
+QUEUE_ALLOWED_ACTIONS = {
+    "update_guardrails",
+    "set_battery_discharge_min",
+    "set_battery_mode",
+    "set_ev_mode",
+    "set_mode_and_schedule",
+    "update_solar_batt_priority",
+    "set_ev_discharge_limit",
+}
+
+QUEUE_NUMERIC_CONDITIONS = {
+    "batt_soc_gte",
+    "batt_soc_lte",
+    "ev_soc_gte",
+    "ev_soc_lte",
+    "total_pv_w_gte",
+    "total_pv_w_lte",
+    "surplus_w_gte",
+    "surplus_w_lte",
+}
+
+QUEUE_ALLOWED_CONDITIONS = QUEUE_NUMERIC_CONDITIONS | {
+    "ev_conn",
+    "ev_reconnected",
+    "batt_vendor_mode",
+}
+
 TELEMETRY_COLUMNS = (
     "ts_epoch",
     "ts_iso",
@@ -259,6 +286,25 @@ CREATE TABLE IF NOT EXISTS ev_trips (
 );
 CREATE INDEX IF NOT EXISTS idx_ev_trips_ret ON ev_trips(returned_epoch);
 
+CREATE TABLE IF NOT EXISTS command_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_iso TEXT NOT NULL,
+    created_epoch REAL NOT NULL,
+    created_by TEXT NOT NULL DEFAULT 'assistant',
+    label TEXT NOT NULL,
+    not_before_iso TEXT,
+    not_before_epoch REAL,
+    expires_iso TEXT NOT NULL,
+    expires_epoch REAL NOT NULL,
+    conditions_json TEXT NOT NULL,
+    action TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    executed_iso TEXT,
+    result_detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_command_queue_status ON command_queue(status, not_before_epoch);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
@@ -269,6 +315,16 @@ CREATE TABLE IF NOT EXISTS settings (
 
 def _now_jst_iso() -> str:
     return datetime.now(JST).isoformat(timespec="seconds")
+
+
+def _parse_iso_jst(text: str) -> tuple[str, float]:
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Timestamp must be a non-empty ISO 8601 string")
+    dt = datetime.fromisoformat(text.strip())
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=JST)
+    dt_jst = dt.astimezone(JST)
+    return dt_jst.isoformat(timespec="seconds"), dt_jst.timestamp()
 
 
 def _counter_delta(values: list[int | None]) -> float | None:
@@ -1169,6 +1225,170 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _deserialize_command_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["conditions"] = json.loads(d.pop("conditions_json", "{}"))
+        d["params"] = json.loads(d.pop("params_json", "{}"))
+        return d
+
+    def enqueue_command(
+        self,
+        *,
+        label: str,
+        action: str,
+        params: dict[str, Any],
+        conditions: dict[str, Any] | None = None,
+        not_before: str | None = None,
+        expires_at: str | None = None,
+        created_by: str = "assistant",
+    ) -> dict[str, Any]:
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("label must be a non-empty string")
+        label = label.strip()
+        if action not in QUEUE_ALLOWED_ACTIONS:
+            raise ValueError(f"action must be one of {sorted(QUEUE_ALLOWED_ACTIONS)}")
+        if not isinstance(params, dict):
+            raise ValueError("params must be a JSON object")
+
+        norm_cond: dict[str, Any] = {}
+        if conditions is not None:
+            if not isinstance(conditions, dict):
+                raise ValueError("conditions must be a JSON object")
+            for k, v in conditions.items():
+                if k not in QUEUE_ALLOWED_CONDITIONS:
+                    raise ValueError(f"Unknown condition key: {k}")
+                if k == "ev_conn":
+                    if v not in ("43", "30"):
+                        raise ValueError("ev_conn must be '43' or '30'")
+                    norm_cond[k] = v
+                elif k == "ev_reconnected":
+                    if not isinstance(v, bool):
+                        raise ValueError("ev_reconnected must be a boolean")
+                    norm_cond[k] = v
+                elif k == "batt_vendor_mode":
+                    if not isinstance(v, str) or not v.strip():
+                        raise ValueError("batt_vendor_mode must be a non-empty string")
+                    norm_cond[k] = v.strip().upper()
+                elif k in QUEUE_NUMERIC_CONDITIONS:
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        raise ValueError(f"{k} must be a number")
+                    norm_cond[k] = int(v)
+
+        now_epoch = time.time()
+        created_iso = datetime.fromtimestamp(now_epoch, tz=JST).isoformat(timespec="seconds")
+
+        nb_iso: str | None = None
+        nb_epoch: float | None = None
+        if not_before is not None and str(not_before).strip():
+            nb_iso, nb_epoch = _parse_iso_jst(str(not_before))
+
+        if expires_at is not None and str(expires_at).strip():
+            exp_iso, exp_epoch = _parse_iso_jst(str(expires_at))
+        else:
+            exp_epoch = (nb_epoch if nb_epoch is not None else now_epoch) + 86400.0
+            exp_iso = datetime.fromtimestamp(exp_epoch, tz=JST).isoformat(timespec="seconds")
+
+        floor_epoch = nb_epoch if nb_epoch is not None else now_epoch
+        if exp_epoch <= floor_epoch:
+            raise ValueError("expires_at must be later than not_before (or current time)")
+
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO command_queue (
+                    created_iso, created_epoch, created_by, label,
+                    not_before_iso, not_before_epoch, expires_iso, expires_epoch,
+                    conditions_json, action, params_json, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                """,
+                (
+                    created_iso,
+                    now_epoch,
+                    str(created_by or "assistant"),
+                    label,
+                    nb_iso,
+                    nb_epoch,
+                    exp_iso,
+                    exp_epoch,
+                    json.dumps(norm_cond, ensure_ascii=False),
+                    action,
+                    json.dumps(params, ensure_ascii=False),
+                ),
+            )
+            cmd_id = cur.lastrowid
+            row = self._conn.execute("SELECT * FROM command_queue WHERE id = ?", (cmd_id,)).fetchone()
+            self._conn.commit()
+        assert row is not None
+        return self._deserialize_command_row(row)
+
+    def list_commands(self, status: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        lim = max(1, min(200, limit))
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM command_queue
+                    WHERE status = ?
+                    ORDER BY COALESCE(not_before_epoch, created_epoch) ASC, id DESC
+                    LIMIT ?
+                    """,
+                    (status, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM command_queue
+                    ORDER BY
+                        CASE WHEN status = 'pending' THEN 0 ELSE 1 END,
+                        COALESCE(not_before_epoch, created_epoch) ASC,
+                        id DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        return [self._deserialize_command_row(r) for r in rows]
+
+    def get_pending_commands(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM command_queue WHERE status = 'pending' ORDER BY id ASC"
+            ).fetchall()
+        return [self._deserialize_command_row(r) for r in rows]
+
+    def update_command_status(
+        self,
+        cmd_id: int,
+        status: str,
+        *,
+        executed_iso: str | None = None,
+        result_detail: str | None = None,
+    ) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE command_queue
+                SET status = ?, executed_iso = ?, result_detail = ?
+                WHERE id = ?
+                """,
+                (status, executed_iso, result_detail, cmd_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def cancel_command(self, cmd_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE command_queue
+                SET status = 'cancelled', executed_iso = ?, result_detail = 'cancelled'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (_now_jst_iso(), cmd_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def get_db_stats(self) -> dict[str, Any]:
         with self._lock:
             counts = {}
@@ -1177,6 +1397,7 @@ class Database:
                 "hourly_summary",
                 "daily_summary",
                 "ev_trips",
+                "command_queue",
                 "weather_forecasts",
                 "jma_forecasts",
                 "control_log",
