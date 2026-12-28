@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 import struct
 import threading
@@ -36,6 +37,8 @@ EV_MODE_MAP = {
     "discharge": 0x43,
     "standby": 0x44,
 }
+
+EV_DEFAULT_DISCHARGE_LIMIT_W = 5900
 
 
 def _parse_hhmm(text: str) -> tuple[int, int]:
@@ -147,6 +150,8 @@ class EssController:
         self._sbp_soc_reached_lockout = False
         self._sbp_reason = "OFF"
         self._sbp_last_surplus_w: int | None = None
+        self._ev_discharge_limit_w: int | None = None
+        self._ev_ec_limited = False
         self._ev_last_connected: dict[str, Any] | None = db.get_setting("ev_last_connected")
         self._ev_departed: dict[str, Any] | None = db.get_setting("ev_departed")
 
@@ -176,6 +181,11 @@ class EssController:
                     self._exit_sbp("shutdown", restore_auto=True)
                 except Exception as exc:
                     log.warning("Failed to restore ESS-T3 on shutdown: %s", exc)
+            if self._ev_ec_limited:
+                try:
+                    self.restore_ev_discharge_limit("shutdown", actor="guardrail:ev_discharge_min_pct")
+                except Exception as exc:
+                    log.warning("Failed to restore EV 0xEC on shutdown: %s", exc)
             self._client.__exit__(None, None, None)
             self._client = None
         log.info("EssController stopped")
@@ -215,9 +225,11 @@ class EssController:
             if ev_conn_hex == "30":
                 ev_e4 = None
                 ev_e2 = None
+                ev_ec = None
             else:
                 ev_e4 = self._get(EOJ_EV, 0xE4)
                 ev_e2 = self._get(EOJ_EV, 0xE2)
+                ev_ec = self._get(EOJ_EV, 0xEC) if ev_conn_hex == "43" else None
             ev_d3 = self._get(EOJ_EV, 0xD3)
             ev_d4 = self._get(EOJ_EV, 0xD4)
             ev_d5 = self._get(EOJ_EV, 0xD5)
@@ -286,6 +298,12 @@ class EssController:
         with self._state_lock:
             self._latest_sample = sample
             self._last_poll_error = None
+            if ev_conn_hex == "43":
+                ev_ec_val = _u32(ev_ec)
+                if ev_ec_val is not None:
+                    self._ev_discharge_limit_w = ev_ec_val
+            else:
+                self._ev_discharge_limit_w = None
 
         self._evaluate_guardrails(sample)
         self._evaluate_solar_batt_priority(sample)
@@ -405,7 +423,54 @@ class EssController:
             self.set_ev_mode(action, actor="guardrail:ev_charge_max_pct")
 
         ev_min = guardrails.get("ev_discharge_min_pct", {})
-        if (
+        ev_min_action = ev_min.get("action", "ec_zero")
+        if ev_min_action == "ec_zero":
+            if ev_min.get("enabled"):
+                if sample.get("ev_conn") == "43" and sample.get("ev_soc") is not None:
+                    pct = ev_min["pct"]
+                    ev_soc = sample["ev_soc"]
+                    if (
+                        ev_soc <= pct
+                        and self._ev_discharge_limit_w != 0
+                        and _can_fire("ev_discharge_min_pct_zero")
+                    ):
+                        self._guardrail_cooldowns["ev_discharge_min_pct_zero"] = now
+                        log.info(
+                            "Guardrail ev_discharge_min_pct (ec_zero) triggered (soc=%s <= %s)",
+                            ev_soc,
+                            pct,
+                        )
+                        before_w = self._ev_discharge_limit_w
+                        ok, resp_esv = self._set_ev_discharge_power_locked(0)
+                        detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}, soc={ev_soc}%<={pct}%"
+                        if ok:
+                            with self._state_lock:
+                                self._ev_ec_limited = True
+                                self._ev_discharge_limit_w = 0
+                        self.db.log_control(
+                            actor="guardrail:ev_discharge_min_pct",
+                            action="set_ev_discharge_limit:0W",
+                            eoj="027E01",
+                            epc="0xEC",
+                            before_val=str(before_w) if before_w is not None else None,
+                            requested_val="0",
+                            after_val="0" if ok else None,
+                            ok=ok,
+                            detail=detail,
+                        )
+                    elif (
+                        ev_soc >= pct + 2
+                        and (self._ev_ec_limited or self._ev_discharge_limit_w == 0)
+                        and _can_fire("ev_discharge_min_pct_restore")
+                    ):
+                        self._guardrail_cooldowns["ev_discharge_min_pct_restore"] = now
+                        self.restore_ev_discharge_limit(
+                            f"soc_recovered ({ev_soc}% >= {pct + 2}%)",
+                            actor="guardrail:ev_discharge_min_pct",
+                        )
+            elif self._ev_ec_limited:
+                self.restore_ev_discharge_limit("disabled", actor="guardrail:ev_discharge_min_pct")
+        elif (
             ev_min.get("enabled")
             and sample.get("ev_conn") == "43"
             and sample.get("ev_soc") is not None
@@ -415,9 +480,8 @@ class EssController:
             and _can_fire("ev_discharge_min_pct")
         ):
             self._guardrail_cooldowns["ev_discharge_min_pct"] = now
-            action = ev_min.get("action", "auto")
             log.info("Guardrail ev_discharge_min_pct triggered (soc=%s <= %s)", sample["ev_soc"], ev_min["pct"])
-            self.set_ev_mode(action, actor="guardrail:ev_discharge_min_pct")
+            self.set_ev_mode(ev_min_action, actor="guardrail:ev_discharge_min_pct")
 
     def _compute_sbp_target_w(self, surplus_w: int, cfg: dict[str, Any]) -> int:
         raw = surplus_w - cfg["margin_w"]
@@ -428,6 +492,57 @@ class EssController:
         assert self._client is not None
         edt = struct.pack("!I", watts)
         return self._client.set_property(self.config.target_ip, EOJ_BATT, 0xEB, edt)
+
+    def _set_ev_discharge_power_locked(self, watts: int) -> tuple[bool, int | None]:
+        if self._client is None:
+            return (False, None)
+        with self._el_lock:
+            edt = struct.pack("!I", watts)
+            return self._client.set_property(self.config.target_ip, EOJ_EV, 0xEC, edt)
+
+    def restore_ev_discharge_limit(
+        self,
+        reason: str,
+        actor: str = "guardrail:ev_discharge_min_pct",
+    ) -> dict[str, Any] | None:
+        if not self._ev_ec_limited and self._ev_discharge_limit_w != 0:
+            return None
+        before_w = self._ev_discharge_limit_w
+        if self._client is None:
+            return {"ok": False, "before": before_w, "requested": EV_DEFAULT_DISCHARGE_LIMIT_W, "detail": "no client"}
+        ok, resp_esv = self._set_ev_discharge_power_locked(EV_DEFAULT_DISCHARGE_LIMIT_W)
+        detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}, reason={reason}"
+        if ok:
+            with self._state_lock:
+                self._ev_ec_limited = False
+                self._ev_discharge_limit_w = EV_DEFAULT_DISCHARGE_LIMIT_W
+        self.db.log_control(
+            actor=actor,
+            action=f"restore_ev_discharge_limit:{EV_DEFAULT_DISCHARGE_LIMIT_W}W",
+            eoj="027E01",
+            epc="0xEC",
+            before_val=str(before_w) if before_w is not None else None,
+            requested_val=str(EV_DEFAULT_DISCHARGE_LIMIT_W),
+            after_val=str(EV_DEFAULT_DISCHARGE_LIMIT_W) if ok else None,
+            ok=ok,
+            detail=detail,
+        )
+        return {"ok": ok, "before": before_w, "requested": EV_DEFAULT_DISCHARGE_LIMIT_W, "detail": detail}
+
+    def update_guardrails(self, cfg: dict[str, Any], actor: str = "web_ui") -> dict[str, Any]:
+        updated = self.db.set_guardrails(cfg)
+        self.db.log_control(
+            actor=actor,
+            action="update_guardrails",
+            requested_val=json.dumps(updated, ensure_ascii=False),
+            ok=True,
+        )
+        ev_min = updated.get("ev_discharge_min_pct", {})
+        if (not ev_min.get("enabled") or ev_min.get("action") != "ec_zero") and (
+            self._ev_ec_limited or self._ev_discharge_limit_w == 0
+        ):
+            self.restore_ev_discharge_limit("guardrail_updated", actor=actor)
+        return updated
 
     def _exit_sbp(self, reason: str, *, restore_auto: bool = True) -> None:
         was_active = self._sbp_active
@@ -668,12 +783,14 @@ class EssController:
         with self._state_lock:
             sample = dict(self._latest_sample) if self._latest_sample else None
             last_error = self._last_poll_error
+            ev_discharge_limit_w = self._ev_discharge_limit_w
         schedule = parse_f4_schedule(sample.get("batt_schedule_f4")) if sample else None
         return {
             "online": sample is not None and last_error is None,
             "last_error": last_error,
             "telemetry": sample,
             "schedule": schedule,
+            "ev_discharge_limit_w": ev_discharge_limit_w,
             "guardrails": self.db.get_guardrails(),
             "solar_batt_priority": self.get_solar_batt_priority_status(),
             "stats": self.db.get_db_stats(),

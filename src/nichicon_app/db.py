@@ -19,7 +19,7 @@ JST = timezone(timedelta(hours=9))
 DEFAULT_GUARDRAILS: dict[str, Any] = {
     "batt_charge_max_pct": {"enabled": False, "pct": 90, "action": "standby"},
     "ev_charge_max_pct": {"enabled": False, "pct": 80, "action": "auto"},
-    "ev_discharge_min_pct": {"enabled": False, "pct": 40, "action": "auto"},
+    "ev_discharge_min_pct": {"enabled": False, "pct": 40, "action": "ec_zero"},
 }
 
 DEFAULT_SOLAR_BATT_PRIORITY: dict[str, Any] = {
@@ -682,7 +682,11 @@ class Database:
 
     def set_guardrails(self, cfg: dict[str, Any]) -> dict[str, Any]:
         cur = self.get_guardrails()
-        allowed_actions = {"standby", "auto"}
+        allowed_by_key = {
+            "batt_charge_max_pct": {"standby", "auto"},
+            "ev_charge_max_pct": {"standby", "auto"},
+            "ev_discharge_min_pct": {"ec_zero", "auto", "standby"},
+        }
         for key in DEFAULT_GUARDRAILS:
             if key not in cfg or not isinstance(cfg[key], dict):
                 continue
@@ -696,6 +700,7 @@ class Database:
                 cur[key]["pct"] = pct
             if "action" in item:
                 act = str(item["action"])
+                allowed_actions = allowed_by_key[key]
                 if act not in allowed_actions:
                     raise ValueError(f"{key}.action must be one of {sorted(allowed_actions)}")
                 cur[key]["action"] = act

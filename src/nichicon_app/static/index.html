@@ -127,6 +127,7 @@
       <span id="b-conn" class="badge">接続確認中…</span>
       <span id="b-mode" class="badge">モード: --</span>
       <span id="b-ev" class="badge">EV: --</span>
+      <span id="b-ev-limit" class="badge warn" style="display:none">EV放電制限中(0W)</span>
       <span id="b-time" class="badge">--:--:--</span>
     </div>
   </header>
@@ -221,6 +222,9 @@
 
   <div class="card">
     <h2>遠隔操作パネル（フェーズ2）</h2>
+    <div id="standby-note" style="display:none;margin-bottom:12px;padding:8px 12px;border-radius:8px;background:rgba(245,183,0,0.12);border:1px solid rgba(245,183,0,0.45);color:#fde68a;font-size:0.83rem">
+      ※現在「待機(0x05)」のため蓄電池・EVとも停止中です。「自動復帰」を押すとグリーンモード等へ戻ります。
+    </div>
     <div class="ctrl-grid">
       <div class="subpanel">
         <h3>蓄電池 運転モード・スケジュール (0xF4)</h3>
@@ -271,19 +275,19 @@
           <label><input type="checkbox" id="gr-bm-en"> 蓄電池 充電上限</label>
           <input type="number" id="gr-bm-pct" min="10" max="100" step="5" style="width:64px">
           <span>%</span>
-          <select id="gr-bm-act"><option value="standby">待機</option><option value="auto">自動</option></select>
+          <select id="gr-bm-act"><option value="standby">待機(全体停止)</option><option value="auto">自動</option></select>
         </div>
         <div class="guard-row">
           <label><input type="checkbox" id="gr-em-en"> EV 充電上限</label>
           <input type="number" id="gr-em-pct" min="10" max="100" step="5" style="width:64px">
           <span>%</span>
-          <select id="gr-em-act"><option value="auto">自動</option><option value="standby">待機</option></select>
+          <select id="gr-em-act"><option value="auto">自動</option><option value="standby">待機(全体停止)</option></select>
         </div>
         <div class="guard-row">
           <label><input type="checkbox" id="gr-ed-en"> EV 放電下限</label>
           <input type="number" id="gr-ed-pct" min="5" max="95" step="5" style="width:64px">
           <span>%</span>
-          <select id="gr-ed-act"><option value="auto">自動</option><option value="standby">待機</option></select>
+          <select id="gr-ed-act"><option value="ec_zero">放電のみ停止(0xEC=0W)</option><option value="auto">自動</option><option value="standby">待機(全体停止)</option></select>
         </div>
         <button onclick="saveGuardrails()" style="margin-top:10px;width:100%" class="primary">ガードレールを保存</button>
         <div style="font-size:0.74rem;color:var(--muted);margin-top:6px">※初期状態はすべて無効。閾値到達時に自動介入します。</div>
@@ -423,8 +427,11 @@ function updateStatusUI(s) {
 
   const modeLbl = VENDOR_MODES[t.batt_vendor_mode] || t.batt_vendor_mode || "--";
   document.getElementById("b-mode").textContent = "モード: " + modeLbl;
+  document.getElementById("standby-note").style.display = t.batt_vendor_mode === "05" ? "block" : "none";
 
   const evLocked = t.ev_conn === "43";
+  const evEcZero = s.ev_discharge_limit_w === 0;
+  document.getElementById("b-ev-limit").style.display = (evLocked && evEcZero) ? "inline-block" : "none";
   const bEv = document.getElementById("b-ev");
   bEv.textContent = evLocked ? "🔒 EV接続中(ロック)" : (t.ev_conn === "30" ? "🔓 ロック解除/未接続" : `EV: ${t.ev_conn || "--"}`);
   bEv.className = "badge " + (evLocked ? "ev-on" : "warn");
@@ -461,9 +468,10 @@ function updateStatusUI(s) {
   document.getElementById("k-batt-bar").style.width = `${t.batt_soc ?? 0}%`;
 
   document.getElementById("k-ev-soc").textContent = evLocked ? fmtPct(t.ev_soc) : "--%";
-  document.getElementById("k-ev-st").textContent = evLocked ? (t.ev_w > 50 ? "充電中" : (t.ev_w < -50 ? "放電中" : "待機")) : "未接続";
+  document.getElementById("k-ev-st").textContent = evLocked ? (evEcZero ? "放電制限中(0W)" : (t.ev_w > 50 ? "充電中" : (t.ev_w < -50 ? "放電中" : "待機"))) : "未接続";
   const evKwh = t.ev_rem_wh != null ? (t.ev_rem_wh / 1000).toFixed(1) : "--";
-  document.getElementById("k-ev-sub").textContent = `${fmtW(t.ev_w)} / ${evKwh} kWh`;
+  const evLimTxt = (evLocked && s.ev_discharge_limit_w != null) ? ` / 放電上限 ${s.ev_discharge_limit_w} W` : "";
+  document.getElementById("k-ev-sub").textContent = `${fmtW(t.ev_w)} / ${evKwh} kWh${evLimTxt}`;
   document.getElementById("k-ev-bar").style.width = evLocked ? `${t.ev_soc ?? 0}%` : "0%";
 
   document.getElementById("f-pv-val").textContent = fmtW(t.total_pv_w);

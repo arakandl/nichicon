@@ -159,6 +159,73 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
         ctrl._evaluate_guardrails(sample)
         self.assertEqual(ctrl.set_ev_mode.call_count, 1)
 
+    def test_guardrail_ec_zero_validation_and_hysteresis(self):
+        # Default ev_discharge_min_pct action is ec_zero
+        defaults = self.db.get_guardrails()
+        self.assertEqual(defaults["ev_discharge_min_pct"]["action"], "ec_zero")
+        # ec_zero rejected for charge max guardrails
+        with self.assertRaises(ValueError):
+            self.db.set_guardrails({"batt_charge_max_pct": {"action": "ec_zero"}})
+        with self.assertRaises(ValueError):
+            self.db.set_guardrails({"ev_charge_max_pct": {"action": "ec_zero"}})
+
+        cfg = AppConfig(db_path=self.db_path, backup_dir=self.backup_dir)
+        ctrl = EssController(cfg, self.db)
+        calls: list[tuple[tuple[int, int, int], int, bytes]] = []
+
+        def fake_set(target_ip, eoj, epc, edt, **kwargs):
+            calls.append((eoj, epc, edt))
+            return (True, 0x71)
+
+        fake_client = MagicMock()
+        fake_client.set_property.side_effect = fake_set
+        ctrl._client = fake_client
+
+        # Enable ec_zero at 70%
+        ctrl.update_guardrails({"ev_discharge_min_pct": {"enabled": True, "pct": 70, "action": "ec_zero"}})
+        self.assertEqual(calls, [])
+
+        # Preemptive 0W set when ev_soc <= pct even with ev_w == 0
+        ctrl._ev_discharge_limit_w = 5900
+        ctrl._evaluate_guardrails({"batt_soc": 20, "batt_w": 0, "ev_conn": "43", "ev_soc": 70, "ev_w": 0})
+        self.assertEqual(calls, [((0x02, 0x7E, 0x01), 0xEC, (0).to_bytes(4, "big"))])
+        self.assertTrue(ctrl._ev_ec_limited)
+        self.assertEqual(ctrl._ev_discharge_limit_w, 0)
+
+        # No duplicate write while already at 0W, and NO restore at pct + 1 (71%)
+        calls.clear()
+        ctrl._evaluate_guardrails({"batt_soc": 20, "batt_w": 0, "ev_conn": "43", "ev_soc": 69, "ev_w": 0})
+        ctrl._evaluate_guardrails({"batt_soc": 20, "batt_w": 0, "ev_conn": "43", "ev_soc": 71, "ev_w": 0})
+        self.assertEqual(calls, [])
+
+        # Restores 5900W at pct + 2 (72%)
+        ctrl._evaluate_guardrails({"batt_soc": 20, "batt_w": 0, "ev_conn": "43", "ev_soc": 72, "ev_w": 0})
+        self.assertEqual(calls, [((0x02, 0x7E, 0x01), 0xEC, (5900).to_bytes(4, "big"))])
+        self.assertFalse(ctrl._ev_ec_limited)
+        self.assertEqual(ctrl._ev_discharge_limit_w, 5900)
+
+        # Re-trigger (reset cooldown), then disabling via update_guardrails immediately restores 5900W
+        ctrl._guardrail_cooldowns.clear()
+        calls.clear()
+        ctrl._evaluate_guardrails({"batt_soc": 20, "batt_w": 0, "ev_conn": "43", "ev_soc": 68, "ev_w": -2000})
+        self.assertEqual(calls, [((0x02, 0x7E, 0x01), 0xEC, (0).to_bytes(4, "big"))])
+        calls.clear()
+        ctrl.update_guardrails({"ev_discharge_min_pct": {"enabled": False, "pct": 70, "action": "ec_zero"}})
+        self.assertEqual(calls, [((0x02, 0x7E, 0x01), 0xEC, (5900).to_bytes(4, "big"))])
+        self.assertFalse(ctrl._ev_ec_limited)
+        self.assertEqual(ctrl._ev_discharge_limit_w, 5900)
+
+        # Switching action away from ec_zero while limited also immediately restores 5900W
+        ctrl._guardrail_cooldowns.clear()
+        ctrl.update_guardrails({"ev_discharge_min_pct": {"enabled": True, "pct": 70, "action": "ec_zero"}})
+        calls.clear()
+        ctrl._evaluate_guardrails({"batt_soc": 20, "batt_w": 0, "ev_conn": "43", "ev_soc": 68, "ev_w": -1000})
+        self.assertEqual(len(calls), 1)
+        calls.clear()
+        ctrl.update_guardrails({"ev_discharge_min_pct": {"enabled": True, "pct": 70, "action": "standby"}})
+        self.assertEqual(calls, [((0x02, 0x7E, 0x01), 0xEC, (5900).to_bytes(4, "big"))])
+        self.assertFalse(ctrl._ev_ec_limited)
+
     def test_solar_batt_priority_config_and_validation(self):
         cfg = self.db.get_solar_batt_priority()
         self.assertFalse(cfg["enabled"])

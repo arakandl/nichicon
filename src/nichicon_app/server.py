@@ -160,13 +160,7 @@ def make_server(config: AppConfig, db: Database, controller: EssController) -> T
                     return
 
                 if path == "/api/guardrails":
-                    updated = db.set_guardrails(body)
-                    db.log_control(
-                        actor="web_ui",
-                        action="update_guardrails",
-                        requested_val=json.dumps(updated, ensure_ascii=False),
-                        ok=True,
-                    )
+                    updated = controller.update_guardrails(body, actor="web_ui")
                     self._send_json(HTTPStatus.OK, {"ok": True, "guardrails": updated})
                     return
 
