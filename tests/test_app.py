@@ -631,6 +631,70 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_nichicon_cmd_cli(self):
+        import json
+        import subprocess
+        import sys
+        import threading
+        from nichicon_app.server import make_server
+
+        cfg = AppConfig(
+            http_host="127.0.0.1",
+            http_port=0,
+            db_path=self.db_path,
+            backup_dir=self.backup_dir,
+        )
+        ctrl = EssController(cfg, self.db)
+        srv = make_server(cfg, self.db, ctrl)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        script = str(Path(__file__).resolve().parent.parent / "scripts" / "nichicon_cmd.py")
+        base = f"http://127.0.0.1:{port}"
+
+        def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, script, "--api-url", base, *args],
+                cwd="/tmp",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        try:
+            res = run_cli("status")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("ガードレール:", res.stdout)
+
+            res = run_cli(
+                "queue", "add",
+                "--label", "CLIテスト予約",
+                "--action", "update_guardrails",
+                "--params", json.dumps({"ev_discharge_min_pct": {"enabled": True, "pct": 40, "action": "ec_zero"}}),
+                "--conditions", json.dumps({"ev_conn": "43"}),
+                "--not-before", "2026-12-29T18:00:00+09:00",
+                "--expires-at", "2026-12-30T06:00:00+09:00",
+                "--json",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cid = json.loads(res.stdout)["command"]["id"]
+
+            res = run_cli("queue", "list", "--status", "pending")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"#{cid}", res.stdout)
+            self.assertIn("CLIテスト予約", res.stdout)
+
+            res = run_cli("queue", "cancel", str(cid))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"#{cid}", res.stdout)
+
+            res = run_cli("guardrail", "set", "--key", "ev_discharge_min_pct", "--enabled", "true", "--pct", "50", "--action", "ec_zero")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(self.db.get_guardrails()["ev_discharge_min_pct"], {"enabled": True, "pct": 50, "action": "ec_zero"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 class TestConfig(unittest.TestCase):
     def test_load_dotenv_and_from_env(self):
