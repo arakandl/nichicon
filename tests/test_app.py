@@ -695,6 +695,99 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_weather_jma_fallback_to_best_match(self):
+        from nichicon_app.weather import build_weather_api_response
+
+        issued = "2026-12-29T06:00:00+09:00"
+        issued_ep = datetime.fromisoformat(issued).timestamp()
+        d1_t = "2026-12-29T12:00:00+09:00"
+        d4_t = "2027-01-01T12:00:00+09:00"
+        self.db.upsert_weather_forecasts([
+            # Day 1: JMA has valid solar radiation -> prefer JMA
+            {
+                "source": "open_meteo_jma",
+                "issued_at": issued,
+                "issued_epoch": issued_ep,
+                "target_time": d1_t,
+                "target_epoch": datetime.fromisoformat(d1_t).timestamp(),
+                "lead_hours": 6,
+                "temp_c": 12.0,
+                "humidity_pct": 45.0,
+                "cloud_cover_pct": 10.0,
+                "shortwave_wm2": 500.0,
+                "direct_wm2": 400.0,
+                "diffuse_wm2": 100.0,
+                "precip_mm": 0.0,
+                "sunshine_sec": 3600.0,
+            },
+            {
+                "source": "open_meteo_best",
+                "issued_at": issued,
+                "issued_epoch": issued_ep,
+                "target_time": d1_t,
+                "target_epoch": datetime.fromisoformat(d1_t).timestamp(),
+                "lead_hours": 6,
+                "temp_c": 99.0,
+                "humidity_pct": 99.0,
+                "cloud_cover_pct": 99.0,
+                "shortwave_wm2": 100.0,
+                "direct_wm2": 50.0,
+                "diffuse_wm2": 50.0,
+                "precip_mm": 5.0,
+                "sunshine_sec": 600.0,
+            },
+            # Day 4: JMA has shortwave_wm2=None and stale cloud_cover_pct=0.0 -> fall back to best
+            {
+                "source": "open_meteo_jma",
+                "issued_at": issued,
+                "issued_epoch": issued_ep,
+                "target_time": d4_t,
+                "target_epoch": datetime.fromisoformat(d4_t).timestamp(),
+                "lead_hours": 78,
+                "temp_c": 15.0,
+                "humidity_pct": 50.0,
+                "cloud_cover_pct": 0.0,
+                "shortwave_wm2": None,
+                "direct_wm2": None,
+                "diffuse_wm2": None,
+                "precip_mm": 0.0,
+                "sunshine_sec": None,
+            },
+            {
+                "source": "open_meteo_best",
+                "issued_at": issued,
+                "issued_epoch": issued_ep,
+                "target_time": d4_t,
+                "target_epoch": datetime.fromisoformat(d4_t).timestamp(),
+                "lead_hours": 78,
+                "temp_c": 11.5,
+                "humidity_pct": 60.0,
+                "cloud_cover_pct": 48.0,
+                "shortwave_wm2": 420.0,
+                "direct_wm2": 280.0,
+                "diffuse_wm2": 140.0,
+                "precip_mm": 0.2,
+                "sunshine_sec": 3000.0,
+            },
+        ])
+
+        res = build_weather_api_response(self.db, location_name="test")
+        self.assertEqual(res["primary_source"], "open_meteo_jma+best")
+        by_day = {d["date"]: d for d in res["daily"]}
+
+        d1 = by_day["2026-12-29"]
+        self.assertEqual(d1["source"], "open_meteo_jma")
+        self.assertEqual(d1["radiation_kwh_m2"], 0.5)
+        self.assertEqual(d1["cloud_daytime_pct"], 10.0)
+
+        d4 = by_day["2027-01-01"]
+        self.assertEqual(d4["source"], "open_meteo_best")
+        self.assertGreater(d4["radiation_kwh_m2"], 0.0)
+        self.assertEqual(d4["radiation_kwh_m2"], 0.42)
+        self.assertEqual(d4["cloud_daytime_pct"], 48.0)
+        self.assertGreater(d4["sunshine_hours"], 0.0)
+        self.assertEqual(d4["temp_max_c"], 11.5)
+
 
 class TestConfig(unittest.TestCase):
     def test_load_dotenv_and_from_env(self):

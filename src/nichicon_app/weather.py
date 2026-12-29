@@ -175,9 +175,57 @@ def build_weather_api_response(
     """Build structured 7-day solar/weather forecast response for API & dashboard."""
     jma_issued, jma_rows = db.get_latest_open_meteo_rows("open_meteo_jma")
     best_issued, best_rows = db.get_latest_open_meteo_rows("open_meteo_best")
-    primary_source = "open_meteo_jma" if jma_rows else "open_meteo_best"
-    primary_issued = jma_issued if jma_rows else best_issued
-    primary_rows = jma_rows if jma_rows else best_rows
+
+    fill_fields = (
+        "temp_c",
+        "humidity_pct",
+        "cloud_cover_pct",
+        "shortwave_wm2",
+        "direct_wm2",
+        "diffuse_wm2",
+        "precip_mm",
+        "sunshine_sec",
+    )
+    jma_by_time = {r["target_time"]: r for r in jma_rows}
+    best_by_time = {r["target_time"]: r for r in best_rows}
+    all_times = sorted(set(jma_by_time) | set(best_by_time))
+
+    merged_rows: list[dict[str, Any]] = []
+    used_sources: set[str] = set()
+    for t in all_times:
+        jr = jma_by_time.get(t)
+        br = best_by_time.get(t)
+        if jr is not None and jr.get("shortwave_wm2") is not None:
+            row = dict(jr)
+            if br is not None:
+                for k in fill_fields:
+                    if row.get(k) is None and br.get(k) is not None:
+                        row[k] = br[k]
+            row["_src"] = "open_meteo_jma"
+            used_sources.add("open_meteo_jma")
+            merged_rows.append(row)
+        elif br is not None:
+            row = dict(br)
+            if jr is not None:
+                for k in fill_fields:
+                    if row.get(k) is None and jr.get(k) is not None:
+                        row[k] = jr[k]
+            row["_src"] = "open_meteo_best"
+            used_sources.add("open_meteo_best")
+            merged_rows.append(row)
+        elif jr is not None:
+            row = dict(jr)
+            row["_src"] = "open_meteo_jma"
+            used_sources.add("open_meteo_jma")
+            merged_rows.append(row)
+
+    if used_sources == {"open_meteo_jma", "open_meteo_best"}:
+        primary_source = "open_meteo_jma+best"
+    elif "open_meteo_jma" in used_sources:
+        primary_source = "open_meteo_jma"
+    else:
+        primary_source = "open_meteo_best"
+    primary_issued = jma_issued or best_issued
 
     jma_summary = _extract_jma_summary(db.get_latest_jma_forecast(), subarea_code=subarea_code)
     jma_text_by_date: dict[str, str] = {}
@@ -186,7 +234,7 @@ def build_weather_api_response(
             jma_text_by_date[st["date"]] = st["weather"]
 
     daily_map: dict[str, list[dict[str, Any]]] = {}
-    for row in primary_rows:
+    for row in merged_rows:
         day = row["target_time"][:10]
         daily_map.setdefault(day, []).append(row)
 
@@ -208,6 +256,13 @@ def build_weather_api_response(
         precip = round(sum((g["precip_mm"] or 0.0) for g in grp), 1)
         sun_hours = round(sum((g["sunshine_sec"] or 0.0) for g in grp) / 3600.0, 1)
         peak_rad = max(((g["shortwave_wm2"] or 0.0) for g in grp), default=0.0)
+        day_srcs = {g.get("_src") for g in grp}
+        if day_srcs == {"open_meteo_jma", "open_meteo_best"}:
+            day_src = "jma+best"
+        elif "open_meteo_jma" in day_srcs:
+            day_src = "open_meteo_jma"
+        else:
+            day_src = "open_meteo_best"
         daily.append({
             "date": day,
             "temp_min_c": round(min(temps), 1) if temps else None,
@@ -219,6 +274,7 @@ def build_weather_api_response(
             "sunshine_hours": sun_hours,
             "precip_mm": precip,
             "jma_weather": jma_text_by_date.get(day),
+            "source": day_src,
         })
 
     return {
@@ -242,6 +298,6 @@ def build_weather_api_response(
                 "diffuse_wm2": r["diffuse_wm2"],
                 "precip_mm": r["precip_mm"],
             }
-            for r in primary_rows[:48]
+            for r in merged_rows[:48]
         ],
     }
