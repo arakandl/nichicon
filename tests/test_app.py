@@ -691,9 +691,104 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
             res = run_cli("guardrail", "set", "--key", "ev_discharge_min_pct", "--enabled", "true", "--pct", "50", "--action", "ec_zero")
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(self.db.get_guardrails()["ev_discharge_min_pct"], {"enabled": True, "pct": 50, "action": "ec_zero"})
+
+            res = run_cli("peak-cut", "on", "--max-buy-w", "13000")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(self.db.get_peak_cut()["enabled"])
+            self.assertEqual(self.db.get_peak_cut()["max_grid_buy_w"], 13000)
+
+            res = run_cli("peak-cut", "off")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(self.db.get_peak_cut()["enabled"])
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_peak_cut_config_and_validation(self):
+        cfg = self.db.get_peak_cut()
+        self.assertFalse(cfg["enabled"])
+        self.assertEqual(cfg["max_grid_buy_w"], 13000)
+        self.assertEqual(cfg["fast_poll_w"], 10000)
+        updated = self.db.set_peak_cut({
+            "enabled": True,
+            "max_grid_buy_w": 12500,
+            "fast_poll_w": 9500,
+            "margin_w": 400,
+            "release_hold_sec": 30,
+        })
+        self.assertTrue(updated["enabled"])
+        self.assertEqual(updated["max_grid_buy_w"], 12500)
+        with self.assertRaises(ValueError):
+            self.db.set_peak_cut({"fast_poll_w": 12500, "max_grid_buy_w": 12500})
+        with self.assertRaises(ValueError):
+            self.db.set_peak_cut({"max_grid_buy_w": True})
+        with self.assertRaises(ValueError):
+            self.db.set_peak_cut({"max_grid_buy_w": 25000})
+
+    def test_peak_cut_state_machine(self):
+        import time as _time
+
+        cfg = AppConfig(db_path=self.db_path, backup_dir=self.backup_dir)
+        ctrl = EssController(cfg, self.db)
+        calls: list[tuple[tuple[int, int, int], int, int]] = []
+
+        def fake_set(target_ip, eoj, epc, edt, **kwargs):
+            calls.append((eoj, epc, int.from_bytes(edt, "big")))
+            return (True, 0x71)
+
+        fake_client = MagicMock()
+        fake_client.set_property.side_effect = fake_set
+        ctrl._client = fake_client
+
+        ctrl.update_peak_cut({
+            "enabled": True,
+            "max_grid_buy_w": 13000,
+            "fast_poll_w": 10000,
+            "margin_w": 300,
+            "release_hold_sec": 45,
+        })
+        ctrl._ev_charge_limit_w = 5900
+        ctrl._batt_charge_limit_w = 4000
+
+        # 12,400 W buy -> fast poll enabled, NO writes
+        ctrl._evaluate_peak_cut({"grid_w": -12400, "ev_conn": "43", "ev_w": 5750, "batt_w": 0})
+        self.assertTrue(ctrl._pc_fast_poll)
+        self.assertEqual(calls, [])
+
+        # Overload: buy 13,800 W, safe_ceiling=12,700 -> excess=1,100 -> EV target = 5750 - 1100 = 4650 -> 4600 W
+        ctrl._evaluate_peak_cut({"grid_w": -13800, "ev_conn": "43", "ev_w": 5750, "batt_w": 0})
+        self.assertEqual(calls, [((0x02, 0x7E, 0x01), 0xEB, 4600)])
+        self.assertTrue(ctrl._pc_ev_limited)
+        self.assertEqual(ctrl._pc_ev_target_w, 4600)
+
+        # Severe overload: buy 18,000 W, ev_w 4,600 W -> clamps EV 0xEB to 0 W
+        calls.clear()
+        ctrl._evaluate_peak_cut({"grid_w": -18000, "ev_conn": "43", "ev_w": 4600, "batt_w": 0})
+        self.assertEqual(calls, [((0x02, 0x7E, 0x01), 0xEB, 0)])
+        self.assertEqual(ctrl._pc_ev_target_w, 0)
+
+        # Recovery: headroom = 12700 - 6500 = 6200 W; first poll starts hold timer (no write yet)
+        calls.clear()
+        ctrl._evaluate_peak_cut({"grid_w": -6500, "ev_conn": "43", "ev_w": 0, "batt_w": 0})
+        self.assertEqual(calls, [])
+        self.assertIsNotNone(ctrl._pc_headroom_since_mono)
+
+        # After release_hold_sec -> restores EV 0xEB to 5900 W
+        ctrl._pc_headroom_since_mono = _time.monotonic() - 50.0
+        ctrl._evaluate_peak_cut({"grid_w": -6500, "ev_conn": "43", "ev_w": 0, "batt_w": 0})
+        self.assertEqual(calls, [((0x02, 0x7E, 0x01), 0xEB, 5900)])
+        self.assertFalse(ctrl._pc_ev_limited)
+        self.assertFalse(ctrl._pc_fast_poll)
+
+        # Battery charging overload -> throttles 027D01:0xEB, disable restores 4000 W immediately
+        calls.clear()
+        ctrl._evaluate_peak_cut({"grid_w": -13900, "ev_conn": "43", "ev_w": 0, "batt_w": 4000})
+        self.assertEqual(calls, [((0x02, 0x7D, 0x01), 0xEB, 2800)])
+        self.assertTrue(ctrl._pc_batt_limited)
+        calls.clear()
+        ctrl.update_peak_cut({"enabled": False})
+        self.assertEqual(calls, [((0x02, 0x7D, 0x01), 0xEB, 4000)])
+        self.assertFalse(ctrl._pc_batt_limited)
 
     def test_weather_jma_fallback_to_best_match(self):
         from nichicon_app.weather import build_weather_api_response

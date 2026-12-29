@@ -192,6 +192,12 @@ def _print_status(status: dict[str, Any], queue_data: dict[str, Any]) -> None:
     sbp_on = "ON" if sbp_cfg.get("enabled") else "OFF"
     print(f"太陽光・蓄電池優先充電: {sbp_on} | {sbp_st.get('reason') or '--'}")
 
+    pc = status.get("peak_cut") or {}
+    pc_cfg = pc.get("config") or {}
+    pc_st = pc.get("state") or {}
+    pc_on = f"ON (上限 {pc_cfg.get('max_grid_buy_w')} W / 高速 {pc_cfg.get('fast_poll_w')} W)" if pc_cfg.get("enabled") else "OFF"
+    print(f"ピークカット: {pc_on} | {pc_st.get('reason') or '--'}")
+
     cmds = queue_data.get("commands") or []
     print(f"待機中予約: {len(cmds)}件")
     for c in cmds:
@@ -328,6 +334,14 @@ def build_parser() -> argparse.ArgumentParser:
     ss.add_argument("--max-w", dest="max_w", type=int)
     ss.add_argument("--ev-only", dest="ev_only", type=_parse_bool)
     ss.add_argument("--json", action="store_true")
+
+    spc = sub.add_parser("peak-cut", help="Configure contract-capacity peak-cut throttling")
+    spc.add_argument("state", choices=["on", "off"])
+    spc.add_argument("--max-buy-w", dest="max_buy_w", type=int)
+    spc.add_argument("--fast-poll-w", dest="fast_poll_w", type=int)
+    spc.add_argument("--margin-w", dest="margin_w", type=int)
+    spc.add_argument("--release-hold-sec", dest="release_hold_sec", type=int)
+    spc.add_argument("--json", action="store_true")
 
     sw = sub.add_parser("weather", help="Show 7-day solar/weather forecast")
     sw.add_argument("--json", action="store_true")
@@ -469,6 +483,30 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 sbp = res.get("solar_batt_priority") or {}
                 print(f"太陽光・蓄電池優先充電更新完了: enabled={sbp.get('config', {}).get('enabled')} ({sbp.get('state', {}).get('reason')})")
+            return 0
+
+        if args.cmd == "peak-cut":
+            body = {"enabled": args.state == "on"}
+            for attr, key in (
+                ("max_buy_w", "max_grid_buy_w"),
+                ("fast_poll_w", "fast_poll_w"),
+                ("margin_w", "margin_w"),
+                ("release_hold_sec", "release_hold_sec"),
+            ):
+                val = getattr(args, attr)
+                if val is not None:
+                    body[key] = val
+            res = _api_request(base_url, "POST", "/api/peak_cut", payload=body)
+            if args.json:
+                _print_json(res)
+            else:
+                pc = res.get("peak_cut") or {}
+                cfg = pc.get("config") or {}
+                print(
+                    f"ピークカット更新完了: enabled={cfg.get('enabled')}"
+                    f" max={cfg.get('max_grid_buy_w')}W fast={cfg.get('fast_poll_w')}W"
+                    f" ({pc.get('state', {}).get('reason')})"
+                )
             return 0
 
         if args.cmd == "weather":

@@ -32,6 +32,14 @@ DEFAULT_SOLAR_BATT_PRIORITY: dict[str, Any] = {
     "only_when_ev_connected": True,
 }
 
+DEFAULT_PEAK_CUT: dict[str, Any] = {
+    "enabled": False,
+    "max_grid_buy_w": 13000,
+    "fast_poll_w": 10000,
+    "margin_w": 300,
+    "release_hold_sec": 45,
+}
+
 QUEUE_ALLOWED_ACTIONS = {
     "update_guardrails",
     "set_battery_discharge_min",
@@ -40,6 +48,7 @@ QUEUE_ALLOWED_ACTIONS = {
     "set_mode_and_schedule",
     "update_solar_batt_priority",
     "set_ev_discharge_limit",
+    "update_peak_cut",
 }
 
 QUEUE_NUMERIC_CONDITIONS = {
@@ -794,6 +803,41 @@ class Database:
         if cur["stop_threshold_w"] >= cur["start_threshold_w"]:
             raise ValueError("stop_threshold_w must be less than start_threshold_w")
         self.set_setting("solar_batt_priority", cur)
+        return cur
+
+    def get_peak_cut(self) -> dict[str, Any]:
+        saved = self.get_setting("peak_cut")
+        merged = dict(DEFAULT_PEAK_CUT)
+        if isinstance(saved, dict):
+            for k in DEFAULT_PEAK_CUT:
+                if k in saved:
+                    merged[k] = saved[k]
+        return merged
+
+    def set_peak_cut(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_peak_cut()
+        if "enabled" in cfg:
+            cur["enabled"] = bool(cfg["enabled"])
+        int_bounds = {
+            "max_grid_buy_w": (3000, 20000),
+            "fast_poll_w": (2000, 19000),
+            "margin_w": (0, 2000),
+            "release_hold_sec": (10, 300),
+        }
+        for key, (lo, hi) in int_bounds.items():
+            if key in cfg:
+                raw = cfg[key]
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    raise ValueError(f"{key} must be an integer between {lo} and {hi}")
+                val = int(raw)
+                if not (lo <= val <= hi):
+                    raise ValueError(f"{key} must be between {lo} and {hi}")
+                cur[key] = val
+        if cur["fast_poll_w"] >= cur["max_grid_buy_w"]:
+            raise ValueError("fast_poll_w must be less than max_grid_buy_w")
+        if cur["margin_w"] >= cur["max_grid_buy_w"]:
+            raise ValueError("margin_w must be less than max_grid_buy_w")
+        self.set_setting("peak_cut", cur)
         return cur
 
     def _find_forecast_for_hour(

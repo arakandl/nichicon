@@ -39,6 +39,11 @@ EV_MODE_MAP = {
 }
 
 EV_DEFAULT_DISCHARGE_LIMIT_W = 5900
+BATT_DEFAULT_CHARGE_LIMIT_W = 4000
+EV_DEFAULT_CHARGE_LIMIT_W = 5900
+PEAK_CUT_FAST_POLL_SEC = 3.0
+EV_MIN_EFFECTIVE_CHARGE_W = 500
+BATT_MIN_EFFECTIVE_CHARGE_W = 300
 
 
 def _parse_hhmm(text: str) -> tuple[int, int]:
@@ -152,6 +157,16 @@ class EssController:
         self._sbp_last_surplus_w: int | None = None
         self._ev_discharge_limit_w: int | None = None
         self._ev_ec_limited = False
+        self._ev_charge_limit_w: int | None = None
+        self._batt_charge_limit_w: int | None = None
+        self._pc_ev_limited = False
+        self._pc_batt_limited = False
+        self._pc_ev_target_w: int | None = None
+        self._pc_batt_target_w: int | None = None
+        self._pc_fast_poll = False
+        self._pc_headroom_since_mono: float | None = None
+        self._pc_reason = "OFF"
+        self._pc_last_buy_w: int | None = None
         self._prev_ev_conn: str | None = None
         self._ev_last_connected: dict[str, Any] | None = db.get_setting("ev_last_connected")
         self._ev_departed: dict[str, Any] | None = db.get_setting("ev_departed")
@@ -187,6 +202,11 @@ class EssController:
                     self.restore_ev_discharge_limit("shutdown", actor="guardrail:ev_discharge_min_pct")
                 except Exception as exc:
                     log.warning("Failed to restore EV 0xEC on shutdown: %s", exc)
+            if self._pc_ev_limited or self._pc_batt_limited:
+                try:
+                    self._restore_peak_cut("shutdown")
+                except Exception as exc:
+                    log.warning("Failed to restore peak_cut limits on shutdown: %s", exc)
             self._client.__exit__(None, None, None)
             self._client = None
         log.info("EssController stopped")
@@ -218,6 +238,7 @@ class EssController:
             batt_f2 = self._get(EOJ_BATT, 0xF2)
             batt_f4 = self._get(EOJ_BATT, 0xF4)
             batt_f5 = self._get(EOJ_BATT, 0xF5)
+            batt_eb = self._get(EOJ_BATT, 0xEB)
             batt_d8 = self._get(EOJ_BATT, 0xD8)
             batt_d6 = self._get(EOJ_BATT, 0xD6)
 
@@ -226,10 +247,12 @@ class EssController:
             if ev_conn_hex == "30":
                 ev_e4 = None
                 ev_e2 = None
+                ev_eb = None
                 ev_ec = None
             else:
                 ev_e4 = self._get(EOJ_EV, 0xE4)
                 ev_e2 = self._get(EOJ_EV, 0xE2)
+                ev_eb = self._get(EOJ_EV, 0xEB) if ev_conn_hex == "43" else None
                 ev_ec = self._get(EOJ_EV, 0xEC) if ev_conn_hex == "43" else None
             ev_d3 = self._get(EOJ_EV, 0xD3)
             ev_d4 = self._get(EOJ_EV, 0xD4)
@@ -299,16 +322,24 @@ class EssController:
         with self._state_lock:
             self._latest_sample = sample
             self._last_poll_error = None
+            batt_eb_val = _u32(batt_eb)
+            if batt_eb_val is not None:
+                self._batt_charge_limit_w = batt_eb_val
             if ev_conn_hex == "43":
+                ev_eb_val = _u32(ev_eb)
+                if ev_eb_val is not None:
+                    self._ev_charge_limit_w = ev_eb_val
                 ev_ec_val = _u32(ev_ec)
                 if ev_ec_val is not None:
                     self._ev_discharge_limit_w = ev_ec_val
             else:
+                self._ev_charge_limit_w = None
                 self._ev_discharge_limit_w = None
 
         self._evaluate_command_queue(sample)
         self._evaluate_guardrails(sample)
         self._evaluate_solar_batt_priority(sample)
+        self._evaluate_peak_cut(sample)
         self._track_ev_trip(sample)
         return sample
 
@@ -502,6 +533,327 @@ class EssController:
             edt = struct.pack("!I", watts)
             return self._client.set_property(self.config.target_ip, EOJ_EV, 0xEC, edt)
 
+    def _set_ev_charge_power_locked(self, watts: int) -> tuple[bool, int | None]:
+        if self._client is None:
+            return (False, None)
+        with self._el_lock:
+            edt = struct.pack("!I", watts)
+            return self._client.set_property(self.config.target_ip, EOJ_EV, 0xEB, edt)
+
+    def _restore_peak_cut(self, reason: str, actor: str = "peak_cut") -> None:
+        ev_was = self._pc_ev_limited
+        batt_was = self._pc_batt_limited
+        prev_ev = self._pc_ev_target_w
+        prev_batt = self._pc_batt_target_w
+        self._pc_headroom_since_mono = None
+        if not ev_was and not batt_was:
+            return
+
+        if ev_was:
+            ok, resp_esv = self._set_ev_charge_power_locked(EV_DEFAULT_CHARGE_LIMIT_W)
+            detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}, reason={reason}"
+            if ok:
+                with self._state_lock:
+                    self._pc_ev_limited = False
+                    self._pc_ev_target_w = None
+                    self._ev_charge_limit_w = EV_DEFAULT_CHARGE_LIMIT_W
+            self.db.log_control(
+                actor=actor,
+                action=f"restore_ev_charge:{EV_DEFAULT_CHARGE_LIMIT_W}W",
+                eoj="027E01",
+                epc="0xEB",
+                before_val=str(prev_ev) if prev_ev is not None else None,
+                requested_val=str(EV_DEFAULT_CHARGE_LIMIT_W),
+                after_val=str(EV_DEFAULT_CHARGE_LIMIT_W) if ok else None,
+                ok=ok,
+                detail=detail,
+            )
+
+        if batt_was:
+            if self._client is None:
+                ok, resp_esv = False, None
+            else:
+                with self._el_lock:
+                    ok, resp_esv = self._set_eb_raw_locked(BATT_DEFAULT_CHARGE_LIMIT_W)
+            detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}, reason={reason}"
+            if ok:
+                with self._state_lock:
+                    self._pc_batt_limited = False
+                    self._pc_batt_target_w = None
+                    self._batt_charge_limit_w = BATT_DEFAULT_CHARGE_LIMIT_W
+            self.db.log_control(
+                actor=actor,
+                action=f"restore_batt_charge:{BATT_DEFAULT_CHARGE_LIMIT_W}W",
+                eoj="027D01",
+                epc="0xEB",
+                before_val=str(prev_batt) if prev_batt is not None else None,
+                requested_val=str(BATT_DEFAULT_CHARGE_LIMIT_W),
+                after_val=str(BATT_DEFAULT_CHARGE_LIMIT_W) if ok else None,
+                ok=ok,
+                detail=detail,
+            )
+
+    def _evaluate_peak_cut(self, sample: dict[str, Any]) -> None:
+        cfg = self.db.get_peak_cut()
+        grid_w = sample.get("grid_w")
+        buy_w = max(0, -grid_w) if grid_w is not None else None
+        self._pc_last_buy_w = buy_w
+
+        if not cfg.get("enabled"):
+            if self._pc_ev_limited or self._pc_batt_limited:
+                self._restore_peak_cut("disabled")
+            self._pc_fast_poll = False
+            self._pc_reason = "OFF"
+            return
+
+        if buy_w is None:
+            return
+
+        max_buy = int(cfg["max_grid_buy_w"])
+        margin = int(cfg["margin_w"])
+        safe_ceiling = max_buy - margin
+        self._pc_fast_poll = (buy_w >= int(cfg["fast_poll_w"])) or self._pc_ev_limited or self._pc_batt_limited
+        now_mono = time.monotonic()
+
+        if buy_w > max_buy:
+            self._pc_headroom_since_mono = None
+            if self._sbp_active:
+                self._exit_sbp("peak_cut_override", restore_auto=True)
+
+            excess_w = buy_w - safe_ceiling
+            actions_taken: list[str] = []
+
+            if sample.get("ev_conn") == "43" and ((sample.get("ev_w") or 0) > 150 or self._pc_ev_limited):
+                cur_ev_w = max(0, sample.get("ev_w") or 0)
+                cur_cap = (
+                    self._pc_ev_target_w
+                    if self._pc_ev_target_w is not None
+                    else (self._ev_charge_limit_w or EV_DEFAULT_CHARGE_LIMIT_W)
+                )
+                raw_target = min(cur_ev_w, cur_cap) - excess_w
+                new_target = (
+                    0
+                    if raw_target < EV_MIN_EFFECTIVE_CHARGE_W
+                    else min(EV_DEFAULT_CHARGE_LIMIT_W, (int(raw_target) // 100) * 100)
+                )
+                if not self._pc_ev_limited or new_target != self._pc_ev_target_w:
+                    before_w = self._pc_ev_target_w if self._pc_ev_target_w is not None else self._ev_charge_limit_w
+                    ok, resp_esv = self._set_ev_charge_power_locked(new_target)
+                    detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}, buy={buy_w}W>{max_buy}W"
+                    if ok:
+                        with self._state_lock:
+                            self._pc_ev_limited = True
+                            self._pc_ev_target_w = new_target
+                            self._ev_charge_limit_w = new_target
+                    self.db.log_control(
+                        actor="peak_cut",
+                        action=f"throttle_ev:{new_target}W",
+                        eoj="027E01",
+                        epc="0xEB",
+                        before_val=str(before_w) if before_w is not None else None,
+                        requested_val=str(new_target),
+                        after_val=str(new_target) if ok else None,
+                        ok=ok,
+                        detail=detail,
+                    )
+                actions_taken.append(f"EV充電制限中 ({self._pc_ev_target_w} W)")
+                reduced = max(0, cur_ev_w - new_target)
+                excess_w = max(0, excess_w - reduced)
+
+            if excess_w > 100 and ((sample.get("batt_w") or 0) > 150 or self._pc_batt_limited):
+                cur_batt_w = max(0, sample.get("batt_w") or 0)
+                cur_cap = (
+                    self._pc_batt_target_w
+                    if self._pc_batt_target_w is not None
+                    else (self._batt_charge_limit_w or BATT_DEFAULT_CHARGE_LIMIT_W)
+                )
+                raw_target = min(cur_batt_w, cur_cap) - excess_w
+                new_target = (
+                    0
+                    if raw_target < BATT_MIN_EFFECTIVE_CHARGE_W
+                    else min(BATT_DEFAULT_CHARGE_LIMIT_W, (int(raw_target) // 100) * 100)
+                )
+                if not self._pc_batt_limited or new_target != self._pc_batt_target_w:
+                    before_w = self._pc_batt_target_w if self._pc_batt_target_w is not None else self._batt_charge_limit_w
+                    if self._client is None:
+                        ok, resp_esv = False, None
+                    else:
+                        with self._el_lock:
+                            ok, resp_esv = self._set_eb_raw_locked(new_target)
+                    detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}, buy={buy_w}W>{max_buy}W"
+                    if ok:
+                        with self._state_lock:
+                            self._pc_batt_limited = True
+                            self._pc_batt_target_w = new_target
+                            self._batt_charge_limit_w = new_target
+                    self.db.log_control(
+                        actor="peak_cut",
+                        action=f"throttle_batt:{new_target}W",
+                        eoj="027D01",
+                        epc="0xEB",
+                        before_val=str(before_w) if before_w is not None else None,
+                        requested_val=str(new_target),
+                        after_val=str(new_target) if ok else None,
+                        ok=ok,
+                        detail=detail,
+                    )
+                actions_taken.append(f"蓄電池充電制限中 ({self._pc_batt_target_w} W)")
+
+            if actions_taken:
+                self._pc_reason = " / ".join(actions_taken) + f" (買電 {buy_w:,} W)"
+            else:
+                self._pc_reason = f"警戒: 充電なしで買電超過 ({buy_w:,} W > {max_buy:,} W)"
+            return
+
+        if self._pc_ev_limited or self._pc_batt_limited:
+            headroom_w = safe_ceiling - buy_w
+            if headroom_w < 400:
+                self._pc_headroom_since_mono = None
+                parts = []
+                if self._pc_ev_limited:
+                    parts.append(f"EV {self._pc_ev_target_w} W")
+                if self._pc_batt_limited:
+                    parts.append(f"蓄電池 {self._pc_batt_target_w} W")
+                self._pc_reason = f"制限維持 ({', '.join(parts)} / 買電 {buy_w:,} W)"
+                return
+
+            if self._pc_headroom_since_mono is None:
+                self._pc_headroom_since_mono = now_mono
+            held = now_mono - self._pc_headroom_since_mono
+            hold_sec = int(cfg["release_hold_sec"])
+            if held < hold_sec:
+                parts = []
+                if self._pc_ev_limited:
+                    parts.append(f"EV {self._pc_ev_target_w} W")
+                if self._pc_batt_limited:
+                    parts.append(f"蓄電池 {self._pc_batt_target_w} W")
+                self._pc_reason = f"復帰待機 {int(held)}/{hold_sec}s ({', '.join(parts)} / 余力 {headroom_w:,} W)"
+                return
+
+            if self._pc_batt_limited:
+                cur_t = self._pc_batt_target_w if self._pc_batt_target_w is not None else 0
+                cur_actual = max(0, sample.get("batt_w") or 0)
+                if cur_t == 0:
+                    cand = min(BATT_DEFAULT_CHARGE_LIMIT_W, (headroom_w // 100) * 100)
+                    next_t = cand if cand >= BATT_MIN_EFFECTIVE_CHARGE_W else None
+                elif cur_actual > 150:
+                    cand = min(BATT_DEFAULT_CHARGE_LIMIT_W, ((cur_actual + headroom_w) // 100) * 100)
+                    next_t = cand if (cand == BATT_DEFAULT_CHARGE_LIMIT_W or cand >= cur_t + 300) else None
+                else:
+                    next_t = BATT_DEFAULT_CHARGE_LIMIT_W
+
+                if next_t is not None:
+                    if self._client is None:
+                        ok, resp_esv = False, None
+                    else:
+                        with self._el_lock:
+                            ok, resp_esv = self._set_eb_raw_locked(next_t)
+                    is_full = next_t >= BATT_DEFAULT_CHARGE_LIMIT_W
+                    detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}, buy={buy_w}W, headroom={headroom_w}W"
+                    if ok:
+                        with self._state_lock:
+                            self._batt_charge_limit_w = next_t
+                            if is_full:
+                                self._pc_batt_limited = False
+                                self._pc_batt_target_w = None
+                            else:
+                                self._pc_batt_target_w = next_t
+                    self.db.log_control(
+                        actor="peak_cut",
+                        action=f"{'restore' if is_full else 'release'}_batt:{next_t}W",
+                        eoj="027D01",
+                        epc="0xEB",
+                        before_val=str(cur_t),
+                        requested_val=str(next_t),
+                        after_val=str(next_t) if ok else None,
+                        ok=ok,
+                        detail=detail,
+                    )
+                    self._pc_headroom_since_mono = now_mono
+
+            if self._pc_ev_limited:
+                cur_t = self._pc_ev_target_w if self._pc_ev_target_w is not None else 0
+                cur_actual = max(0, sample.get("ev_w") or 0)
+                if cur_t == 0:
+                    cand = min(EV_DEFAULT_CHARGE_LIMIT_W, (headroom_w // 100) * 100)
+                    next_t = cand if cand >= EV_MIN_EFFECTIVE_CHARGE_W else None
+                elif cur_actual > 150:
+                    cand = min(EV_DEFAULT_CHARGE_LIMIT_W, ((cur_actual + headroom_w) // 100) * 100)
+                    next_t = cand if (cand == EV_DEFAULT_CHARGE_LIMIT_W or cand >= cur_t + 300) else None
+                else:
+                    next_t = EV_DEFAULT_CHARGE_LIMIT_W
+
+                if next_t is not None:
+                    ok, resp_esv = self._set_ev_charge_power_locked(next_t)
+                    is_full = next_t >= EV_DEFAULT_CHARGE_LIMIT_W
+                    detail = f"esv={esv_name(resp_esv) if resp_esv is not None else 'timeout'}, buy={buy_w}W, headroom={headroom_w}W"
+                    if ok:
+                        with self._state_lock:
+                            self._ev_charge_limit_w = next_t
+                            if is_full:
+                                self._pc_ev_limited = False
+                                self._pc_ev_target_w = None
+                            else:
+                                self._pc_ev_target_w = next_t
+                    self.db.log_control(
+                        actor="peak_cut",
+                        action=f"{'restore' if is_full else 'release'}_ev:{next_t}W",
+                        eoj="027E01",
+                        epc="0xEB",
+                        before_val=str(cur_t),
+                        requested_val=str(next_t),
+                        after_val=str(next_t) if ok else None,
+                        ok=ok,
+                        detail=detail,
+                    )
+                    self._pc_headroom_since_mono = now_mono
+
+            if not self._pc_ev_limited and not self._pc_batt_limited:
+                self._pc_headroom_since_mono = None
+                self._pc_fast_poll = buy_w >= int(cfg["fast_poll_w"])
+                self._pc_reason = f"高速監視中 ({buy_w:,} W)" if self._pc_fast_poll else f"監視中 ({buy_w:,} W)"
+            else:
+                parts = []
+                if self._pc_ev_limited:
+                    parts.append(f"EV {self._pc_ev_target_w} W")
+                if self._pc_batt_limited:
+                    parts.append(f"蓄電池 {self._pc_batt_target_w} W")
+                self._pc_reason = f"段階復帰中 ({', '.join(parts)} / 買電 {buy_w:,} W)"
+            return
+
+        self._pc_reason = f"高速監視中 ({buy_w:,} W)" if self._pc_fast_poll else f"監視中 ({buy_w:,} W)"
+
+    def get_peak_cut_status(self) -> dict[str, Any]:
+        return {
+            "config": self.db.get_peak_cut(),
+            "state": {
+                "active": self._pc_ev_limited or self._pc_batt_limited,
+                "fast_poll": self._pc_fast_poll,
+                "last_buy_w": self._pc_last_buy_w,
+                "ev_limited": self._pc_ev_limited,
+                "ev_target_w": self._pc_ev_target_w,
+                "batt_limited": self._pc_batt_limited,
+                "batt_target_w": self._pc_batt_target_w,
+                "reason": self._pc_reason,
+            },
+        }
+
+    def update_peak_cut(self, cfg: dict[str, Any], actor: str = "web_ui") -> dict[str, Any]:
+        updated = self.db.set_peak_cut(cfg)
+        self.db.log_control(
+            actor=actor,
+            action="update_peak_cut",
+            requested_val=json.dumps(updated, ensure_ascii=False),
+            ok=True,
+        )
+        if not updated["enabled"]:
+            self._restore_peak_cut("disabled", actor=actor)
+            self._pc_fast_poll = False
+            self._pc_reason = "OFF"
+        else:
+            self._pc_reason = "待機中（次回ポーリングで評価）"
+        return self.get_peak_cut_status()
+
     def set_ev_discharge_limit(self, watts: int, actor: str = "web_ui") -> dict[str, Any]:
         if isinstance(watts, bool) or not isinstance(watts, int) or not (0 <= watts <= EV_DEFAULT_DISCHARGE_LIMIT_W):
             raise ValueError(f"EV放電上限は 0〜{EV_DEFAULT_DISCHARGE_LIMIT_W} W の整数で指定してください")
@@ -586,6 +938,26 @@ class EssController:
             watts = int(raw_w)
             if not (0 <= watts <= EV_DEFAULT_DISCHARGE_LIMIT_W):
                 raise ValueError(f"watts must be between 0 and {EV_DEFAULT_DISCHARGE_LIMIT_W}")
+        elif action == "update_peak_cut":
+            int_bounds = {
+                "max_grid_buy_w": (3000, 20000),
+                "fast_poll_w": (2000, 19000),
+                "margin_w": (0, 2000),
+                "release_hold_sec": (10, 300),
+            }
+            for k, (lo, hi) in int_bounds.items():
+                if k in params:
+                    val = params[k]
+                    if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                        raise ValueError(f"{k} must be an integer between {lo} and {hi}")
+            cur_pc = self.db.get_peak_cut()
+            max_w = params.get("max_grid_buy_w", cur_pc["max_grid_buy_w"])
+            fast_w = params.get("fast_poll_w", cur_pc["fast_poll_w"])
+            margin_w = params.get("margin_w", cur_pc["margin_w"])
+            if fast_w >= max_w:
+                raise ValueError("fast_poll_w must be less than max_grid_buy_w")
+            if margin_w >= max_w:
+                raise ValueError("margin_w must be less than max_grid_buy_w")
         else:
             raise ValueError(f"Unsupported queue action: {action}")
 
@@ -717,6 +1089,9 @@ class EssController:
             if action == "set_ev_discharge_limit":
                 res = self.set_ev_discharge_limit(int(params["watts"]), actor=actor)
                 return bool(res.get("ok")), str(res.get("detail", ""))
+            if action == "update_peak_cut":
+                res = self.update_peak_cut(params, actor=actor)
+                return True, json.dumps(res.get("config", {}), ensure_ascii=False)
             return False, f"Unknown action: {action}"
         except Exception as exc:
             return False, str(exc)
@@ -981,7 +1356,8 @@ class EssController:
                 with self._state_lock:
                     self._last_poll_error = str(exc)
             elapsed = time.monotonic() - started
-            wait_sec = max(1.0, self.config.poll_interval_sec - elapsed)
+            interval = PEAK_CUT_FAST_POLL_SEC if self._pc_fast_poll else self.config.poll_interval_sec
+            wait_sec = max(1.0, interval - elapsed)
             self._stop_event.wait(wait_sec)
 
     def _maybe_fetch_weather_on_boot(self) -> None:
@@ -1048,6 +1424,8 @@ class EssController:
             sample = dict(self._latest_sample) if self._latest_sample else None
             last_error = self._last_poll_error
             ev_discharge_limit_w = self._ev_discharge_limit_w
+            ev_charge_limit_w = self._ev_charge_limit_w
+            batt_charge_limit_w = self._batt_charge_limit_w
         schedule = parse_f4_schedule(sample.get("batt_schedule_f4")) if sample else None
         return {
             "online": sample is not None and last_error is None,
@@ -1055,8 +1433,11 @@ class EssController:
             "telemetry": sample,
             "schedule": schedule,
             "ev_discharge_limit_w": ev_discharge_limit_w,
+            "ev_charge_limit_w": ev_charge_limit_w,
+            "batt_charge_limit_w": batt_charge_limit_w,
             "guardrails": self.db.get_guardrails(),
             "solar_batt_priority": self.get_solar_batt_priority_status(),
+            "peak_cut": self.get_peak_cut_status(),
             "stats": self.db.get_db_stats(),
         }
 

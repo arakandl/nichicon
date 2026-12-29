@@ -175,6 +175,11 @@ def make_server(config: AppConfig, db: Database, controller: EssController) -> T
                     self._send_json(HTTPStatus.OK, {"ok": True, "solar_batt_priority": sbp})
                     return
 
+                if path == "/api/peak_cut":
+                    pc = controller.update_peak_cut(body, actor="web_ui")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "peak_cut": pc})
+                    return
+
                 if path == "/api/queue":
                     actor = str(body.get("created_by") or "api")
                     cmd = controller.enqueue_command(body, actor=actor)

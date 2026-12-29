@@ -128,6 +128,7 @@
       <span id="b-mode" class="badge">モード: --</span>
       <span id="b-ev" class="badge">EV: --</span>
       <span id="b-ev-limit" class="badge warn" style="display:none">EV放電制限中(0W)</span>
+      <span id="b-pc-limit" class="badge err" style="display:none">ピークカット制限中</span>
       <span id="b-time" class="badge">--:--:--</span>
     </div>
   </header>
@@ -334,6 +335,40 @@
         <button onclick="saveSolarBattPriority()" style="margin-top:8px;width:100%" class="primary">優先充電設定を保存</button>
         <div style="font-size:0.73rem;color:var(--muted);margin-top:6px">※OFFにすると 0xDA=自動・0xEB=4000W に自動復元します。</div>
       </div>
+
+      <div class="subpanel">
+        <h3 style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span>契約容量ピークカット</span>
+          <span id="pc-badge" class="badge" style="font-size:0.72rem">OFF</span>
+        </h3>
+        <div id="pc-status" style="font-size:0.78rem;color:var(--muted);margin-bottom:8px">買電: -- W / 状態: OFF</div>
+        <div class="guard-row" style="grid-template-columns:1fr auto">
+          <label><input type="checkbox" id="pc-en"> 機能を有効にする（0xEB動的制限）</label>
+          <span></span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>目標買電上限</span>
+          <input type="number" id="pc-max" min="3000" max="20000" step="100" style="width:82px">
+          <span>W</span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>高速監視開始値</span>
+          <input type="number" id="pc-fast" min="2000" max="19000" step="100" style="width:82px">
+          <span>W</span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>安全マージン</span>
+          <input type="number" id="pc-margin" min="0" max="2000" step="50" style="width:74px">
+          <span>W</span>
+        </div>
+        <div class="guard-row" style="grid-template-columns:1fr auto auto">
+          <span>復帰待機時間</span>
+          <input type="number" id="pc-hold" min="10" max="300" step="5" style="width:74px">
+          <span>秒</span>
+        </div>
+        <button onclick="savePeakCut()" style="margin-top:8px;width:100%" class="primary">ピークカット設定を保存</button>
+        <div style="font-size:0.73rem;color:var(--muted);margin-top:6px">※超過時は EV→蓄電池の順に充電電力を絞り、余力回復後に自動復帰します。</div>
+      </div>
     </div>
   </div>
 
@@ -407,6 +442,7 @@ let lastStatus = null;
 let scheduleDirty = false;
 let guardrailsLoaded = false;
 let sbpLoaded = false;
+let pcLoaded = false;
 
 function toast(msg, isErr=false) {
   const el = document.getElementById("toast");
@@ -568,6 +604,36 @@ function updateStatusUI(s) {
       document.getElementById("sbp-margin").value = sc.margin_w;
       document.getElementById("sbp-max").value = sc.max_charge_w;
       document.getElementById("sbp-evonly").checked = !!sc.only_when_ev_connected;
+    }
+  }
+  if (s.peak_cut) {
+    const pcc = s.peak_cut.config;
+    const pcs = s.peak_cut.state;
+    const badge = document.getElementById("pc-badge");
+    const hdrBadge = document.getElementById("b-pc-limit");
+    hdrBadge.style.display = pcs.active ? "inline-block" : "none";
+    if (pcs.active) {
+      badge.textContent = "制限中";
+      badge.className = "badge err";
+    } else if (pcc.enabled && pcs.fast_poll) {
+      badge.textContent = "高速監視";
+      badge.className = "badge warn";
+    } else if (pcc.enabled) {
+      badge.textContent = "監視中";
+      badge.className = "badge ok";
+    } else {
+      badge.textContent = "OFF";
+      badge.className = "badge";
+    }
+    const buyTxt = pcs.last_buy_w != null ? `${Math.round(pcs.last_buy_w).toLocaleString()} W` : "-- W";
+    document.getElementById("pc-status").textContent = `買電: ${buyTxt} / ${pcs.reason || "--"}`;
+    if (!pcLoaded) {
+      pcLoaded = true;
+      document.getElementById("pc-en").checked = !!pcc.enabled;
+      document.getElementById("pc-max").value = pcc.max_grid_buy_w;
+      document.getElementById("pc-fast").value = pcc.fast_poll_w;
+      document.getElementById("pc-margin").value = pcc.margin_w;
+      document.getElementById("pc-hold").value = pcc.release_hold_sec;
     }
   }
   if (s.stats) {
@@ -887,6 +953,23 @@ async function saveSolarBattPriority() {
     await postJson("/api/solar_batt_priority", payload);
     sbpLoaded = false;
     toast(enabled ? "太陽光余剰・蓄電池優先充電を有効化しました" : "太陽光余剰・蓄電池優先充電を無効化・復元しました");
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function savePeakCut() {
+  const enabled = document.getElementById("pc-en").checked;
+  const payload = {
+    enabled,
+    max_grid_buy_w: Number(document.getElementById("pc-max").value),
+    fast_poll_w: Number(document.getElementById("pc-fast").value),
+    margin_w: Number(document.getElementById("pc-margin").value),
+    release_hold_sec: Number(document.getElementById("pc-hold").value),
+  };
+  try {
+    await postJson("/api/peak_cut", payload);
+    pcLoaded = false;
+    toast(enabled ? `ピークカットを有効化しました (${payload.max_grid_buy_w.toLocaleString()} W)` : "ピークカットを無効化・復元しました");
     refreshAll();
   } catch (e) { toast(e.message, true); }
 }
