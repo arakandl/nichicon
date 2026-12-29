@@ -2,6 +2,9 @@
 .env
 .env.local
 
+# Private local policy & household notes
+private/
+
 # Runtime DB, raw snapshots, and logs (may contain local IPs / device serials)
 data/
 *.db
