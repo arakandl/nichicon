@@ -283,9 +283,10 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
         ctrl._evaluate_solar_batt_priority(sample(ev_da="42"))
         self.assertEqual(calls, [])
 
-        # 2 consecutive high-surplus polls -> sets 0xEB FIRST, then 0xDA=0x42
-        ctrl._evaluate_solar_batt_priority(sample(pv=3000, load=1500))  # surplus 1500 -> target 1400
-        self.assertEqual(calls, [])
+        # SBP_ENTER_STREAK (6) consecutive high-surplus polls -> sets 0xEB FIRST, then 0xDA=0x42
+        for _ in range(5):
+            ctrl._evaluate_solar_batt_priority(sample(pv=3000, load=1500))  # surplus 1500 -> target 1400
+            self.assertEqual(calls, [])
         ctrl._evaluate_solar_batt_priority(sample(pv=3000, load=1500))
         self.assertEqual(calls, [
             (0xEB, (1400).to_bytes(4, "big")),
@@ -301,6 +302,28 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
         # Large change (surplus 2500 -> target 2400) -> updates 0xEB
         ctrl._evaluate_solar_batt_priority(sample(pv=4000, load=1500, batt_da="42"))
         self.assertEqual(calls, [(0xEB, (2400).to_bytes(4, "big"))])
+
+        # Low-surplus exit sets re-entry cooldown (no immediate re-entry)
+        import time as _time
+        ctrl._sbp_entered_mono = _time.monotonic() - 200.0
+        calls.clear()
+        for _ in range(6):
+            ctrl._evaluate_solar_batt_priority(sample(pv=1500, load=1500, batt_da="42"))
+        self.assertFalse(ctrl._sbp_active)
+        self.assertIn((0xDA, b"\x46"), calls)
+        self.assertIn((0xEB, (4000).to_bytes(4, "big")), calls)
+
+        calls.clear()
+        for _ in range(6):
+            ctrl._evaluate_solar_batt_priority(sample(pv=3000, load=1500))
+        self.assertEqual(calls, [])
+        self.assertFalse(ctrl._sbp_active)
+
+        # After cooldown elapses -> can re-enter after 6 consecutive high-surplus polls
+        ctrl._sbp_last_exit_mono = _time.monotonic() - 200.0
+        for _ in range(6):
+            ctrl._evaluate_solar_batt_priority(sample(pv=3000, load=1500))
+        self.assertTrue(ctrl._sbp_active)
 
         # Target SOC reached -> restores 0xDA=0x46 and 0xEB=4000
         calls.clear()
@@ -438,13 +461,22 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
         ctrl._track_ev_trip(s(t0 + 180, "43", 80, 69600))
         self.assertEqual(len(self.db.get_ev_trips()), 0)
 
-        # Real away trip (departed after t0 + 180, returned at t0 + 3900 => 62 min, -8700 Wh)
+        # Real away trip (departed after t0 + 180, reconnect spike ignored, valid return at t0 + 3900 => 62 min, -8700 Wh)
         ctrl._track_ev_trip(s(t0 + 300, "30"))
+        ctrl._track_ev_trip(s(t0 + 3880, "43", 70, 4587450))
+        self.assertEqual(len(self.db.get_ev_trips()), 0)
         ctrl._track_ev_trip(s(t0 + 3900, "43", 70, 60900))
         trips = self.db.get_ev_trips()
         self.assertEqual(len(trips), 1)
         self.assertEqual(trips[0]["used_wh"], 8700)
         self.assertAlmostEqual(trips[0]["away_minutes"], 62.0, places=1)
+
+        # Transient ev_conn == "FF" should not log a state_changed event or clobber prev ev_conn
+        ctrl._detect_external_changes({"ev_conn": "43"})
+        before_logs = len(self.db.get_control_logs(50))
+        ctrl._detect_external_changes({"ev_conn": "FF"})
+        ctrl._detect_external_changes({"ev_conn": "43"})
+        self.assertEqual(len(self.db.get_control_logs(50)), before_logs)
 
     def test_command_queue_validation_execution_expiry_cancel(self):
         cfg = AppConfig(db_path=self.db_path, backup_dir=self.backup_dir)

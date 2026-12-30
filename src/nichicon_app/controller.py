@@ -44,6 +44,11 @@ EV_DEFAULT_CHARGE_LIMIT_W = 5900
 PEAK_CUT_FAST_POLL_SEC = 3.0
 EV_MIN_EFFECTIVE_CHARGE_W = 500
 BATT_MIN_EFFECTIVE_CHARGE_W = 300
+EV_MAX_VALID_REM_WH = 200_000
+SBP_ENTER_STREAK = 6
+SBP_EXIT_STREAK = 6
+SBP_MIN_DWELL_SEC = 120.0
+SBP_REENTRY_COOLDOWN_SEC = 180.0
 
 
 def _parse_hhmm(text: str) -> tuple[int, int]:
@@ -153,6 +158,7 @@ class EssController:
         self._sbp_high_surplus_streak = 0
         self._sbp_low_surplus_streak = 0
         self._sbp_soc_reached_lockout = False
+        self._sbp_last_exit_mono = 0.0
         self._sbp_reason = "OFF"
         self._sbp_last_surplus_w: int | None = None
         self._ev_discharge_limit_w: int | None = None
@@ -274,6 +280,11 @@ class EssController:
         if pv_w is not None or ext_pv_w is not None:
             total_pv_w = (pv_w or 0) + (ext_pv_w or 0)
 
+        ev_rem_wh = _u32(ev_e2)
+        if ev_rem_wh is not None and ev_rem_wh > EV_MAX_VALID_REM_WH:
+            log.debug("Ignoring invalid ev_rem_wh spike: %d Wh", ev_rem_wh)
+            ev_rem_wh = None
+
         sample: dict[str, Any] = {
             "ts_epoch": now,
             "ts_iso": ts_iso,
@@ -304,7 +315,7 @@ class EssController:
             "batt_cum_dis_wh": _u32(batt_d6),
             "ev_conn": ev_conn_hex,
             "ev_soc": _u8(ev_e4),
-            "ev_rem_wh": _u32(ev_e2),
+            "ev_rem_wh": ev_rem_wh,
             "ev_w": _i32(ev_d3),
             "ev_current_01a": _i16(ev_d4),
             "ev_voltage_v": _u16(ev_d5),
@@ -332,7 +343,7 @@ class EssController:
                 ev_ec_val = _u32(ev_ec)
                 if ev_ec_val is not None:
                     self._ev_discharge_limit_w = ev_ec_val
-            else:
+            elif ev_conn_hex == "30":
                 self._ev_charge_limit_w = None
                 self._ev_discharge_limit_w = None
 
@@ -350,7 +361,13 @@ class EssController:
         ts_epoch = sample["ts_epoch"]
         ts_iso = sample["ts_iso"]
 
-        if ev_conn == "43" and ev_rem is not None:
+        if (
+            ev_conn == "43"
+            and ev_rem is not None
+            and 0 <= ev_rem <= EV_MAX_VALID_REM_WH
+            and ev_soc is not None
+            and 0 <= ev_soc <= 100
+        ):
             if self._ev_departed is not None:
                 dep = self._ev_departed
                 away_min = (ts_epoch - dep["ts_epoch"]) / 60.0
@@ -407,6 +424,9 @@ class EssController:
         if self._prev_settings is not None:
             for k, new_v in cur.items():
                 old_v = self._prev_settings.get(k)
+                if k == "ev_conn" and new_v == "FF":
+                    cur[k] = old_v
+                    continue
                 if new_v is not None and old_v is not None and new_v != old_v:
                     self.db.log_control(
                         actor="external_change",
@@ -1191,6 +1211,8 @@ class EssController:
         self._sbp_high_surplus_streak = 0
         self._sbp_low_surplus_streak = 0
         self._sbp_reason = reason
+        if was_active and reason.startswith("low_surplus"):
+            self._sbp_last_exit_mono = time.monotonic()
         if not was_active and prev_eb in (None, 4000):
             return
         if self._client is None:
@@ -1267,15 +1289,22 @@ class EssController:
                 self._sbp_high_surplus_streak = 0
                 self._sbp_reason = "手動/他モード優先中"
                 return
+            if self._sbp_last_exit_mono > 0.0:
+                since_exit = time.monotonic() - self._sbp_last_exit_mono
+                if since_exit < SBP_REENTRY_COOLDOWN_SEC:
+                    self._sbp_high_surplus_streak = 0
+                    rem = int(SBP_REENTRY_COOLDOWN_SEC - since_exit)
+                    self._sbp_reason = f"再突入クールダウン中 ({rem}s)"
+                    return
             if surplus_w is not None and surplus_w >= cfg["start_threshold_w"]:
                 self._sbp_high_surplus_streak += 1
-                self._sbp_reason = f"余剰確認中 ({self._sbp_high_surplus_streak}/2: {surplus_w} W)"
+                self._sbp_reason = f"余剰確認中 ({self._sbp_high_surplus_streak}/{SBP_ENTER_STREAK}: {surplus_w} W)"
             else:
                 self._sbp_high_surplus_streak = 0
                 self._sbp_reason = f"余剰不足 ({surplus_w} W < {cfg['start_threshold_w']} W)"
                 return
 
-            if self._sbp_high_surplus_streak >= 2:
+            if self._sbp_high_surplus_streak >= SBP_ENTER_STREAK:
                 target_w = self._compute_sbp_target_w(surplus_w, cfg)
                 with self._el_lock:
                     assert self._client is not None
@@ -1322,7 +1351,7 @@ class EssController:
         if surplus_w is None or surplus_w < cfg["stop_threshold_w"]:
             self._sbp_low_surplus_streak += 1
             dwell = time.monotonic() - self._sbp_entered_mono
-            if dwell >= 60.0 and self._sbp_low_surplus_streak >= 3:
+            if dwell >= SBP_MIN_DWELL_SEC and self._sbp_low_surplus_streak >= SBP_EXIT_STREAK:
                 self._exit_sbp(f"low_surplus ({surplus_w} W)", restore_auto=True)
                 return
             if self._sbp_last_eb_w is None or abs(200 - self._sbp_last_eb_w) >= 150:
@@ -1330,7 +1359,7 @@ class EssController:
                     eb_ok, _ = self._set_eb_raw_locked(200)
                 if eb_ok:
                     self._sbp_last_eb_w = 200
-            self._sbp_reason = f"低余剰待機 ({self._sbp_low_surplus_streak}/3, 200 W制限)"
+            self._sbp_reason = f"低余剰待機 ({self._sbp_low_surplus_streak}/{SBP_EXIT_STREAK}, 200 W制限)"
             return
 
         self._sbp_low_surplus_streak = 0
@@ -1462,10 +1491,12 @@ class EssController:
         )
         if not updated["enabled"]:
             self._sbp_soc_reached_lockout = False
+            self._sbp_last_exit_mono = 0.0
             self._exit_sbp("disabled", restore_auto=True)
             self._sbp_reason = "OFF"
         else:
             self._sbp_soc_reached_lockout = False
+            self._sbp_last_exit_mono = 0.0
             self._sbp_reason = "待機中（次回ポーリングで評価）"
         return self.get_solar_batt_priority_status()
 
