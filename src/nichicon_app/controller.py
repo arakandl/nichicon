@@ -45,6 +45,7 @@ PEAK_CUT_FAST_POLL_SEC = 3.0
 EV_MIN_EFFECTIVE_CHARGE_W = 500
 BATT_MIN_EFFECTIVE_CHARGE_W = 300
 EV_MAX_VALID_REM_WH = 200_000
+EV_TRIP_SETTLE_SEC = 30.0
 SBP_ENTER_STREAK = 6
 SBP_EXIT_STREAK = 6
 SBP_MIN_DWELL_SEC = 120.0
@@ -176,6 +177,7 @@ class EssController:
         self._prev_ev_conn: str | None = None
         self._ev_last_connected: dict[str, Any] | None = db.get_setting("ev_last_connected")
         self._ev_departed: dict[str, Any] | None = db.get_setting("ev_departed")
+        self._ev_return_seen_epoch: float | None = None
 
     def start(self) -> None:
         self._client = EchonetClient(
@@ -369,8 +371,13 @@ class EssController:
             and 0 <= ev_soc <= 100
         ):
             if self._ev_departed is not None:
+                if self._ev_return_seen_epoch is None:
+                    self._ev_return_seen_epoch = ts_epoch
+                    return
+                if (ts_epoch - self._ev_return_seen_epoch) < EV_TRIP_SETTLE_SEC:
+                    return
                 dep = self._ev_departed
-                away_min = (ts_epoch - dep["ts_epoch"]) / 60.0
+                away_min = (self._ev_return_seen_epoch - dep["ts_epoch"]) / 60.0
                 if away_min >= 5.0:
                     used_wh = (dep["rem_wh"] - ev_rem) if dep.get("rem_wh") is not None else None
                     self.db.record_ev_trip(
@@ -394,6 +401,7 @@ class EssController:
                         detail=f"away={away_min:.1f}min,used={used_wh}Wh",
                     )
                 self._ev_departed = None
+                self._ev_return_seen_epoch = None
                 self.db.set_setting("ev_departed", None)
 
             prev_rem = self._ev_last_connected.get("rem_wh") if self._ev_last_connected else None
@@ -405,9 +413,11 @@ class EssController:
             }
             if prev_rem != ev_rem:
                 self.db.set_setting("ev_last_connected", self._ev_last_connected)
-        elif ev_conn == "30" and self._ev_departed is None and self._ev_last_connected is not None:
-            self._ev_departed = dict(self._ev_last_connected)
-            self.db.set_setting("ev_departed", self._ev_departed)
+        elif ev_conn == "30":
+            self._ev_return_seen_epoch = None
+            if self._ev_departed is None and self._ev_last_connected is not None:
+                self._ev_departed = dict(self._ev_last_connected)
+                self.db.set_setting("ev_departed", self._ev_departed)
 
     def _snapshot_settings(self, sample: dict[str, Any]) -> dict[str, Any]:
         return {

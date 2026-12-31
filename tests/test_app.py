@@ -456,16 +456,21 @@ class TestDatabaseAndGuardrails(unittest.TestCase):
 
         # Connected baseline
         ctrl._track_ev_trip(s(t0, "43", 80, 69600))
-        # Short unlock/relock (< 5 min) -> no trip
+        # Short unlock/relock (< 5 min), settled after +30s -> no trip
         ctrl._track_ev_trip(s(t0 + 60, "30"))
+        ctrl._track_ev_trip(s(t0 + 150, "43", 80, 69600))
         ctrl._track_ev_trip(s(t0 + 180, "43", 80, 69600))
         self.assertEqual(len(self.db.get_ev_trips()), 0)
 
-        # Real away trip (departed after t0 + 180, reconnect spike ignored, valid return at t0 + 3900 => 62 min, -8700 Wh)
+        # Real away trip (departed after t0 + 180, spike & stale 0xE2 ignored until +30s settle at t0 + 3930)
         ctrl._track_ev_trip(s(t0 + 300, "30"))
         ctrl._track_ev_trip(s(t0 + 3880, "43", 70, 4587450))
         self.assertEqual(len(self.db.get_ev_trips()), 0)
-        ctrl._track_ev_trip(s(t0 + 3900, "43", 70, 60900))
+        ctrl._track_ev_trip(s(t0 + 3900, "43", 70, 69600))  # stale pre-departure value
+        self.assertEqual(len(self.db.get_ev_trips()), 0)
+        ctrl._track_ev_trip(s(t0 + 3915, "43", 70, 69600))  # still within 30s settle window
+        self.assertEqual(len(self.db.get_ev_trips()), 0)
+        ctrl._track_ev_trip(s(t0 + 3930, "43", 70, 60900))  # settled valid value
         trips = self.db.get_ev_trips()
         self.assertEqual(len(trips), 1)
         self.assertEqual(trips[0]["used_wh"], 8700)
